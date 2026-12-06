@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::Result;
+use futures_util::stream::{self, StreamExt};
 use teloxide::prelude::*;
 use teloxide::types::{
     ChatAction, FileId, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, MessageId,
@@ -13,7 +14,7 @@ use teloxide::types::{
 };
 
 use crate::config::CONFIG;
-use crate::handlers::access::{check_access_control, is_rate_limited};
+use crate::handlers::access::check_command_access_and_rate_limit;
 use crate::handlers::content::{create_telegraph_page, extract_twitter_urls_and_content};
 use crate::handlers::enrichment::generation_telegraph_context;
 use crate::handlers::media::{
@@ -93,105 +94,147 @@ pub(super) async fn build_image_caption(model_name: &str, prompt: &str) -> Strin
     }
 }
 
+async fn resolve_file_urls(bot: &Bot, file_ids: Vec<FileId>) -> Vec<String> {
+    if file_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut urls = Vec::with_capacity(file_ids.len());
+    let mut stream = stream::iter(file_ids)
+        .map(|id| async move { get_file_url(bot, &id).await.ok() })
+        .buffered(4);
+    while let Some(url) = stream.next().await {
+        if let Some(url) = url {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
 async fn prepare_image_request(
     bot: &Bot,
     state: &AppState,
     message: &Message,
     command_prefix: &str,
     rich: &RichUpdate,
-) -> Result<ImageRequestContext> {
-    let _permit = state.acquire_heavy_command_permit().await;
+) -> Result<(ImageRequestContext, tokio::sync::OwnedSemaphorePermit)> {
+    let permit = state.acquire_heavy_command_permit().await;
     let original_message_text = message_text_or_caption(message).unwrap_or_default();
     let prompt_raw = strip_command_prefix(original_message_text, command_prefix);
-    let mut image_urls = Vec::new();
     let mut seen_file_ids: HashSet<FileId> = HashSet::new();
     let prompt_entities = message_entities_for_text(message);
 
+    let mut primary_file_ids = Vec::new();
     if let Some(media_group_id) = message.media_group_id() {
-        let group_items = state.media_group_items(media_group_id);
-        for item in group_items {
+        for item in state.media_group_items(media_group_id) {
             if seen_file_ids.insert(item.file_id.clone()) {
-                if let Ok(url) = get_file_url(bot, &item.file_id).await {
-                    image_urls.push(url);
+                primary_file_ids.push(item.file_id);
+            }
+        }
+    }
+    if let Some(photo) = message.photo().and_then(|sizes| sizes.last()) {
+        if seen_file_ids.insert(photo.file.id.clone()) {
+            primary_file_ids.push(photo.file.id.clone());
+        }
+    }
+
+    let reply = message.reply_to_message();
+    let mut reply_album_ids = Vec::new();
+    let mut fallback_reply_photo = None;
+    let mut rich_reply_ids = Vec::new();
+    if let Some(reply) = reply {
+        if let Some(media_group_id) = reply.media_group_id() {
+            for item in state.media_group_items(media_group_id) {
+                if seen_file_ids.insert(item.file_id.clone()) {
+                    reply_album_ids.push(item.file_id);
                 }
+            }
+        }
+        if primary_file_ids.is_empty() && reply_album_ids.is_empty() {
+            if let Some(photo) = reply.photo().and_then(|sizes| sizes.last()) {
+                if seen_file_ids.insert(photo.file.id.clone()) {
+                    fallback_reply_photo = Some(photo.file.id.clone());
+                }
+            }
+        }
+        if let Some(attachments) = &rich.reply {
+            let planned_count = primary_file_ids.len()
+                + reply_album_ids.len()
+                + usize::from(fallback_reply_photo.is_some());
+            let remaining = MediaCollectionOptions::for_commands()
+                .max_files
+                .saturating_sub(planned_count);
+            for image in attachments
+                .iter()
+                .filter(|attachment| rich_media_kind(attachment) == MediaKind::Image)
+                .filter(|attachment| seen_file_ids.insert(attachment.file_id.clone()))
+                .take(remaining)
+            {
+                rich_reply_ids.push(image.file_id.clone());
             }
         }
     }
 
-    if let Some(photo_sizes) = message.photo() {
-        if let Some(photo) = photo_sizes.last() {
-            if seen_file_ids.insert(photo.file.id.clone()) {
-                if let Ok(url) = get_file_url(bot, &photo.file.id).await {
+    let reply_text_input = reply.and_then(|reply_msg| {
+        let reply_text = message_text_or_caption(reply_msg).unwrap_or_default();
+        if !reply_text.trim().is_empty() && (!message_has_image(reply_msg) || rich.reply.is_some())
+        {
+            Some((reply_text, message_entities_for_text(reply_msg)))
+        } else {
+            None
+        }
+    });
+
+    let media_urls_fut = async {
+        let mut all_ids = primary_file_ids;
+        all_ids.extend(reply_album_ids);
+        let mut image_urls = resolve_file_urls(bot, all_ids).await;
+        if image_urls.is_empty() {
+            if let Some(id) = fallback_reply_photo {
+                if let Ok(url) = get_file_url(bot, &id).await {
                     image_urls.push(url);
                 }
             }
         }
-    }
+        if !rich_reply_ids.is_empty() {
+            image_urls.extend(resolve_file_urls(bot, rich_reply_ids).await);
+        }
+        image_urls
+    };
 
-    let (mut prompt, twitter_contents) =
-        extract_twitter_urls_and_content(&prompt_raw, prompt_entities.as_deref(), 5).await;
+    let own_twitter_fut =
+        extract_twitter_urls_and_content(&prompt_raw, prompt_entities.as_deref(), 5);
+    let reply_twitter_fut = async {
+        match reply_text_input {
+            Some((reply_text, reply_entities)) => Some(
+                extract_twitter_urls_and_content(reply_text, reply_entities.as_deref(), 5).await,
+            ),
+            None => None,
+        }
+    };
+    let telegraph_fut = generation_telegraph_context(message);
+
+    let (image_urls, (mut prompt, twitter_contents), reply_extracted, telegraph_context) = tokio::join!(
+        media_urls_fut,
+        own_twitter_fut,
+        reply_twitter_fut,
+        telegraph_fut
+    );
+
     let mut twitter_texts: Vec<String> = twitter_contents
         .into_iter()
         .map(|content| content.text_content)
         .collect();
 
-    if let Some(reply) = message.reply_to_message() {
-        let reply_has_images = message_has_image(reply);
-        if let Some(media_group_id) = reply.media_group_id() {
-            let group_items = state.media_group_items(media_group_id);
-            for item in group_items {
-                if seen_file_ids.insert(item.file_id.clone()) {
-                    if let Ok(url) = get_file_url(bot, &item.file_id).await {
-                        image_urls.push(url);
-                    }
-                }
-            }
-        }
-
-        if image_urls.is_empty() {
-            if let Some(photo_sizes) = reply.photo() {
-                if let Some(photo) = photo_sizes.last() {
-                    if seen_file_ids.insert(photo.file.id.clone()) {
-                        if let Ok(url) = get_file_url(bot, &photo.file.id).await {
-                            image_urls.push(url);
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(attachments) = &rich.reply {
-            let remaining = MediaCollectionOptions::for_commands()
-                .max_files
-                .saturating_sub(image_urls.len());
-            let images = attachments
-                .iter()
-                .filter(|attachment| rich_media_kind(attachment) == MediaKind::Image)
-                .filter(|attachment| seen_file_ids.insert(attachment.file_id.clone()))
-                .take(remaining);
-            for image in images {
-                if let Ok(url) = get_file_url(bot, &image.file_id).await {
-                    image_urls.push(url);
-                }
-            }
-        }
-
-        let reply_text = message_text_or_caption(reply).unwrap_or_default();
-        if !reply_text.trim().is_empty() && (!reply_has_images || rich.reply.is_some()) {
-            let reply_entities = message_entities_for_text(reply);
-            let (reply_text, reply_twitter) =
-                extract_twitter_urls_and_content(reply_text, reply_entities.as_deref(), 5).await;
-            twitter_texts.extend(
-                reply_twitter
-                    .into_iter()
-                    .map(|content| content.text_content),
-            );
-
-            if prompt.trim().is_empty() {
-                prompt = reply_text;
-            } else {
-                prompt = format!("{}\n\n{}", reply_text, prompt);
-            }
+    if let Some((reply_text, reply_twitter)) = reply_extracted {
+        twitter_texts.extend(
+            reply_twitter
+                .into_iter()
+                .map(|content| content.text_content),
+        );
+        if prompt.trim().is_empty() {
+            prompt = reply_text;
+        } else {
+            prompt = format!("{}\n\n{}", reply_text, prompt);
         }
     }
 
@@ -203,17 +246,19 @@ async fn prepare_image_request(
             link_context.push('\n');
         }
     }
-    let telegraph_context = generation_telegraph_context(message).await;
     if !telegraph_context.is_empty() {
         link_context.push_str("\n\n");
         link_context.push_str(&telegraph_context);
     }
 
-    Ok(ImageRequestContext {
-        prompt,
-        image_urls,
-        link_context,
-    })
+    Ok((
+        ImageRequestContext {
+            prompt,
+            image_urls,
+            link_context,
+        },
+        permit,
+    ))
 }
 
 pub(super) async fn generate_image_with_configured_default(
@@ -579,15 +624,72 @@ fn gif_reference_ids(message: &Message) -> Result<Vec<FileId>> {
 
 async fn gif_reference_urls(bot: &Bot, message: &Message) -> Result<Vec<String>> {
     let ids = gif_reference_ids(message)?;
-    let mut urls = Vec::new();
-    for id in &ids {
-        urls.push(get_file_url(bot, id).await.map_err(|_| {
+    let mut urls = Vec::with_capacity(ids.len());
+    let mut stream = stream::iter(ids)
+        .map(|id| async move { get_file_url(bot, &id).await })
+        .buffered(4);
+    while let Some(res) = stream.next().await {
+        urls.push(res.map_err(|_| {
             crate::utils::telegram::GifUserError(
                 "Could not retrieve a reference image from Telegram.",
             )
         })?);
     }
     Ok(urls)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_image_selection(
+    bot: &Bot,
+    state: &AppState,
+    message: &Message,
+    user_id: i64,
+    command: PendingImageCommand,
+    context: ImageRequestContext,
+    audit_context: Option<&LlmAuditContext>,
+    prompt_text: String,
+    keyboard: InlineKeyboardMarkup,
+    stage: ImageSelectionStage,
+    initial_model: Option<ImageGenerationModel>,
+) -> Result<()> {
+    let request_key = format!("{}_{}", message.chat.id.0, message.id.0);
+    let selection_message = bot
+        .send_message(message.chat.id, prompt_text)
+        .reply_parameters(ReplyParameters::new(message.id))
+        .reply_markup(keyboard)
+        .await?;
+    let pending = PendingImageRequest {
+        selection_gate: Default::default(),
+        stage,
+        deadline: tokio::time::Instant::now()
+            + Duration::from_secs(CONFIG.limits.model_selection_timeout),
+        user_id,
+        chat_id: message.chat.id.0,
+        message_id: message.id.0 as i64,
+        command,
+        prompt: context.prompt,
+        image_urls: context.image_urls,
+        link_context: context.link_context,
+        selection_message_id: selection_message.id.0 as i64,
+        llm_invocation_id: audit_context.map(|ctx| ctx.invocation_id),
+        model: initial_model,
+        codex_size: None,
+        resolution: None,
+        aspect_ratio: None,
+    };
+    let timeout_bot = bot.clone();
+    let timeout_state = state.clone();
+    state.pending_image_requests.insert_with_deadline(
+        request_key,
+        pending,
+        |request| request.deadline,
+        move |request| async move {
+            let gate = request.selection_gate.clone();
+            let _selection_guard = gate.lock().await;
+            let _ = finalize_image_request(&timeout_bot, &timeout_state, request, None, None).await;
+        },
+    );
+    Ok(())
 }
 
 /// Generate an animated GIF from a Codex sprite sheet.
@@ -597,21 +699,10 @@ pub async fn gif_handler(
     message: Message,
     _prompt: Option<String>,
 ) -> Result<()> {
-    if !check_access_control(&bot, &message, "gif").await {
-        return Ok(());
-    }
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|u| i64::try_from(u.id.0).ok())
-        .unwrap_or_default();
-    if is_rate_limited(user_id) {
-        bot.send_message(
-            message.chat.id,
-            "Rate limit exceeded. Please try again later.",
-        )
-        .reply_parameters(ReplyParameters::new(message.id))
-        .await?;
+    if check_command_access_and_rate_limit(&bot, &message, "gif")
+        .await
+        .is_none()
+    {
         return Ok(());
     }
     let prompt = strip_command_prefix(
@@ -682,25 +773,12 @@ pub async fn img_handler(
     _prompt: Option<String>,
     rich: RichUpdate,
 ) -> Result<()> {
-    if !check_access_control(&bot, &message, "img").await {
+    let Some(user_id) = check_command_access_and_rate_limit(&bot, &message, "img").await else {
         return Ok(());
-    }
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok())
-        .unwrap_or_default();
-    if is_rate_limited(user_id) {
-        bot.send_message(
-            message.chat.id,
-            "Rate limit exceeded. Please try again later.",
-        )
-        .reply_parameters(ReplyParameters::new(message.id))
-        .await?;
-        return Ok(());
-    }
+    };
 
-    let context = prepare_image_request(&bot, &state, &message, "/img", &rich).await?;
+    let (context, _heavy_permit) =
+        prepare_image_request(&bot, &state, &message, "/img", &rich).await?;
     if context.prompt.trim().is_empty()
         && context.image_urls.is_empty()
         && context.link_context.is_empty()
@@ -738,54 +816,26 @@ pub async fn img_handler(
     };
 
     if gemini_available && codex_available {
+        drop(_heavy_permit);
         let audit_context = create_command_audit_context(&state, &message, "img").await;
         let request_key = format!("{}_{}", message.chat.id.0, message.id.0);
-        let selection_message = bot
-            .send_message(message.chat.id, "Choose an image model:")
-            .reply_parameters(ReplyParameters::new(message.id))
-            .reply_markup(build_image_model_keyboard(
-                &request_key,
-                true,
-                true,
-                default_image_model,
-            ))
-            .await?;
-        let pending = PendingImageRequest {
-            selection_gate: Default::default(),
-            stage: ImageSelectionStage::Model,
-            deadline: tokio::time::Instant::now()
-                + Duration::from_secs(CONFIG.limits.model_selection_timeout),
+        let keyboard = build_image_model_keyboard(&request_key, true, true, default_image_model);
+        return enqueue_image_selection(
+            &bot,
+            &state,
+            &message,
             user_id,
-            chat_id: message.chat.id.0,
-            message_id: message.id.0 as i64,
-            command: PendingImageCommand::Img,
-            prompt: context.prompt,
-            image_urls: context.image_urls,
-            link_context: context.link_context,
-            selection_message_id: selection_message.id.0 as i64,
-            llm_invocation_id: audit_context.as_ref().map(|context| context.invocation_id),
-            model: None,
-            codex_size: None,
-            resolution: None,
-            aspect_ratio: None,
-        };
-        let timeout_bot = bot.clone();
-        let timeout_state = state.clone();
-        state.pending_image_requests.insert_with_deadline(
-            request_key,
-            pending,
-            |request| request.deadline,
-            move |request| async move {
-                let gate = request.selection_gate.clone();
-                let _selection_guard = gate.lock().await;
-                let _ =
-                    finalize_image_request(&timeout_bot, &timeout_state, request, None, None).await;
-            },
-        );
-        return Ok(());
+            PendingImageCommand::Img,
+            context,
+            audit_context.as_ref(),
+            "Choose an image model:".to_string(),
+            keyboard,
+            ImageSelectionStage::Model,
+            None,
+        )
+        .await;
     }
 
-    let _heavy_permit = state.acquire_heavy_command_permit().await;
     let audit_context = create_command_audit_context(&state, &message, "img").await;
 
     let processing_message = bot
@@ -843,21 +893,10 @@ pub async fn img2_handler(
     _prompt: Option<String>,
     rich: RichUpdate,
 ) -> Result<()> {
-    if !check_access_control(&bot, &message, "img2").await {
-        return Ok(());
-    }
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok())
-        .unwrap_or_default();
-    if is_rate_limited(user_id) {
-        bot.send_message(
-            message.chat.id,
-            "Rate limit exceeded. Please try again later.",
-        )
-        .reply_parameters(ReplyParameters::new(message.id))
-        .await?;
+    if check_command_access_and_rate_limit(&bot, &message, "img2")
+        .await
+        .is_none()
+    {
         return Ok(());
     }
 
@@ -871,7 +910,8 @@ pub async fn img2_handler(
         return Ok(());
     }
 
-    let context = prepare_image_request(&bot, &state, &message, "/img2", &rich).await?;
+    let (context, _heavy_permit) =
+        prepare_image_request(&bot, &state, &message, "/img2", &rich).await?;
     if context.prompt.trim().is_empty() && context.link_context.is_empty() {
         bot.send_message(message.chat.id, "Please provide a prompt for /img2.")
             .reply_parameters(ReplyParameters::new(message.id))
@@ -879,7 +919,6 @@ pub async fn img2_handler(
         return Ok(());
     }
 
-    let _heavy_permit = state.acquire_heavy_command_permit().await;
     let audit_context = create_command_audit_context(&state, &message, "img2").await;
 
     let processing_message = bot
@@ -942,26 +981,12 @@ pub async fn image_handler(
     _prompt: Option<String>,
     rich: RichUpdate,
 ) -> Result<()> {
-    if !check_access_control(&bot, &message, "image").await {
+    let Some(user_id) = check_command_access_and_rate_limit(&bot, &message, "image").await else {
         return Ok(());
-    }
+    };
 
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok())
-        .unwrap_or_default();
-    if is_rate_limited(user_id) {
-        bot.send_message(
-            message.chat.id,
-            "Rate limit exceeded. Please try again later.",
-        )
-        .reply_parameters(ReplyParameters::new(message.id))
-        .await?;
-        return Ok(());
-    }
-
-    let context = prepare_image_request(&bot, &state, &message, "/image", &rich).await?;
+    let (context, permit) = prepare_image_request(&bot, &state, &message, "/image", &rich).await?;
+    drop(permit);
     if context.prompt.trim().is_empty()
         && context.image_urls.is_empty()
         && context.link_context.is_empty()
@@ -1025,49 +1050,25 @@ pub async fn image_handler(
             Some(ImageGenerationModel::CodexGptImage2),
         )
     };
-    let selection_message = bot
-        .send_message(message.chat.id, selection_text)
-        .reply_parameters(ReplyParameters::new(message.id))
-        .reply_markup(selection_keyboard)
-        .await?;
-    let pending = PendingImageRequest {
-        selection_gate: Default::default(),
-        deadline: tokio::time::Instant::now()
-            + Duration::from_secs(CONFIG.limits.model_selection_timeout),
-        user_id,
-        chat_id: message.chat.id.0,
-        message_id: message.id.0 as i64,
-        command: PendingImageCommand::Image,
-        prompt: context.prompt,
-        image_urls: context.image_urls,
-        link_context: context.link_context,
-        selection_message_id: selection_message.id.0 as i64,
-        llm_invocation_id: audit_context.as_ref().map(|context| context.invocation_id),
-        stage: match initial_model {
-            None => ImageSelectionStage::Model,
-            Some(ImageGenerationModel::Gemini) => ImageSelectionStage::Resolution,
-            Some(ImageGenerationModel::CodexGptImage2) => ImageSelectionStage::CodexSize,
-        },
-        model: initial_model,
-        codex_size: None,
-        resolution: None,
-        aspect_ratio: None,
+    let stage = match initial_model {
+        None => ImageSelectionStage::Model,
+        Some(ImageGenerationModel::Gemini) => ImageSelectionStage::Resolution,
+        Some(ImageGenerationModel::CodexGptImage2) => ImageSelectionStage::CodexSize,
     };
-
-    let timeout_bot = bot.clone();
-    let timeout_state = state.clone();
-    state.pending_image_requests.insert_with_deadline(
-        request_key,
-        pending,
-        |request| request.deadline,
-        move |request| async move {
-            let gate = request.selection_gate.clone();
-            let _selection_guard = gate.lock().await;
-            let _ = finalize_image_request(&timeout_bot, &timeout_state, request, None, None).await;
-        },
-    );
-
-    Ok(())
+    enqueue_image_selection(
+        &bot,
+        &state,
+        &message,
+        user_id,
+        PendingImageCommand::Image,
+        context,
+        audit_context.as_ref(),
+        selection_text,
+        selection_keyboard,
+        stage,
+        initial_model,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1111,7 +1112,7 @@ mod tests {
         ] {
             update["message"]["text"] = json!(text);
             let message: Message = serde_json::from_value(update["message"].clone()).unwrap();
-            let context = prepare_image_request(&bot, &state, &message, prefix, &rich)
+            let (context, _permit) = prepare_image_request(&bot, &state, &message, prefix, &rich)
                 .await
                 .unwrap();
             assert_eq!(context.prompt, expected);

@@ -7,11 +7,10 @@ use std::time::Duration;
 
 use crate::config::CONFIG;
 use crate::db::schema::{
-    self, count_messages, current_search_schema_version, prepare_search_fts,
-    set_search_schema_version,
+    self, current_search_schema_version, prepare_search_fts, set_search_schema_version,
 };
 use crate::db::search::CURRENT_SEARCH_SCHEMA_VERSION;
-use crate::db::search_index::{count_pending_search_rows, spawn_search_rebuild};
+use crate::db::search_index::{has_pending_search_rows, spawn_search_rebuild};
 use crate::db::writer::{db_writer, WriterCommand};
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -40,7 +39,9 @@ impl Database {
             .busy_timeout(Duration::from_secs(5))
             .foreign_keys(true)
             .pragma("cache_size", "-65536")
-            .pragma("mmap_size", "134217728");
+            .pragma("mmap_size", "134217728")
+            .pragma("temp_store", "MEMORY")
+            .pragma("journal_size_limit", "67108864");
         let pool = SqlitePoolOptions::new()
             .max_connections(CONFIG.db.max_connections)
             .connect_with(connect_options)
@@ -48,7 +49,10 @@ impl Database {
         let search_ready = Arc::new(AtomicBool::new(false));
 
         schema::migrate(&pool).await?;
-        sqlx::query("PRAGMA optimize").execute(&pool).await?;
+        schema::ensure_runtime_indexes(&pool).await?;
+        sqlx::query("PRAGMA optimize = 0x10002")
+            .execute(&pool)
+            .await?;
 
         let schema_version = current_search_schema_version(&pool).await?;
         if schema_version != CURRENT_SEARCH_SCHEMA_VERSION {
@@ -67,9 +71,7 @@ impl Database {
 
         info!("Database writer task started");
 
-        let total_rows = count_messages(&pool).await?;
-        let pending_rows = count_pending_search_rows(&pool).await?;
-        if total_rows == 0 || pending_rows == 0 {
+        if !has_pending_search_rows(&pool).await? {
             set_search_schema_version(&pool, CURRENT_SEARCH_SCHEMA_VERSION).await?;
             search_ready.store(true, Ordering::Relaxed);
         } else {

@@ -12,7 +12,7 @@ use tracing::warn;
 use crate::config::CONFIG;
 use crate::db::database::build_message_insert;
 use crate::db::models::{MessageInsert, MessageRow};
-use crate::handlers::access::{check_access_control, is_rate_limited};
+use crate::handlers::access::check_command_access_and_rate_limit;
 use crate::handlers::enrichment::{
     count_sources, enrich_request, entity_link_urls, EnrichmentBudget, SourceKind,
 };
@@ -108,7 +108,6 @@ pub(super) async fn snapshot_reply_context(
         }
     };
     let mut direct = MessageRow {
-        id: 0,
         message_id: reply.id.0 as i64,
         chat_id: reply.chat.id.0,
         user_id: reply.from.as_ref().and_then(|u| i64::try_from(u.id.0).ok()),
@@ -118,7 +117,6 @@ pub(super) async fn snapshot_reply_context(
                 .unwrap_or("[no text or caption]")
                 .to_string(),
         ),
-        language: None,
         date: reply.date,
         reply_to_message_id: None,
         asks_ai: false,
@@ -204,27 +202,10 @@ async fn q_handler_internal(
     mode: QaCommandMode,
     rich: RichUpdate,
 ) -> Result<()> {
-    if !check_access_control(&bot, &message, command_name).await {
+    let Some(user_id) = check_command_access_and_rate_limit(&bot, &message, command_name).await
+    else {
         return Ok(());
-    }
-
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok())
-        .unwrap_or_default();
-    if is_rate_limited(user_id) {
-        reply_with_retry(
-            &bot,
-            message.chat.id,
-            "You're sending commands too quickly. Please wait a moment before trying again.",
-            Some(message.id),
-            None,
-            None,
-        )
-        .await?;
-        return Ok(());
-    }
+    };
     let heavy_permit = state.acquire_heavy_command_permit().await;
 
     let query_text_raw = query.unwrap_or_default();
@@ -483,43 +464,18 @@ async fn q_handler_internal(
         };
         let display_name = model.display_name(&snapshot, mode);
         let youtube_video_count = youtube_video_count_for_model(gemini_youtube.as_ref(), &model);
-        let processing_message_text = if has_video {
-            format!(
-                "Analyzing video and processing your question with {}...",
-                display_name
-            )
-        } else if has_audio {
-            format!(
-                "Analyzing audio and processing your question with {}...",
-                display_name
-            )
-        } else if has_images {
-            format!(
-                "Analyzing {} image(s) and processing your question with {}...",
-                media_summary.images, display_name
-            )
-        } else if has_documents {
-            format!(
-                "Analyzing {} document(s) and processing your question with {}...",
-                media_summary.documents, display_name
-            )
-        } else if twitter_source_count > 0 {
-            format!(
-                "Analyzing {} Twitter post(s) and processing your question with {}...",
-                twitter_source_count, display_name
-            )
-        } else if youtube_video_count > 0 {
-            format!(
-                "Analyzing {} YouTube video(s) and processing your question with {}...",
-                youtube_video_count, display_name
-            )
-        } else {
-            format!("Processing your question with {}...", display_name)
-        };
+        let mut processing_message_text = super::selection_ui::build_qa_processing_message(
+            mode,
+            &display_name,
+            &media_summary,
+            twitter_source_count,
+            youtube_video_count,
+        );
+        processing_message_text.push_str(&media_note);
         let processing_message = reply_with_retry(
             &bot,
             message.chat.id,
-            &(processing_message_text + &media_note),
+            &processing_message_text,
             Some(message.id),
             None,
             None,
@@ -528,15 +484,14 @@ async fn q_handler_internal(
         let mut timer = start_command_timer(command_name, &message);
         let pending_request = PendingQRequest {
             user_id,
-            query: query_text.clone(),
-            reply_context: reply_context.clone(),
+            query: query_text,
+            reply_context,
             telegram_language_code: user_language_code.map(str::to_string),
             enrichment,
             gemini_youtube,
             chat_id: message.chat.id.0,
             message_id: message.id.0 as i64,
             selection_message_id: processing_message.id.0 as i64,
-            original_user_id: user_id,
             llm_invocation_id: audit_context.as_ref().map(|context| context.invocation_id),
             timestamp: now_unix_seconds(),
             command_timer: None,
@@ -557,6 +512,8 @@ async fn q_handler_internal(
         result?;
         return Ok(());
     }
+
+    drop(heavy_permit);
 
     let has_media = has_images || has_video || has_audio || has_documents;
     let mut selection_text = "Please select which AI model to use for your question:".to_string();
@@ -582,7 +539,7 @@ async fn q_handler_internal(
 
     let pending_request = PendingQRequest {
         user_id,
-        query: query_text.clone(),
+        query: query_text,
         reply_context,
         telegram_language_code: user_language_code.map(str::to_string),
         enrichment,
@@ -590,7 +547,6 @@ async fn q_handler_internal(
         chat_id: message.chat.id.0,
         message_id: message.id.0 as i64,
         selection_message_id: selection_message.id.0 as i64,
-        original_user_id: user_id,
         llm_invocation_id: audit_context.as_ref().map(|context| context.invocation_id),
         timestamp: now_unix_seconds(),
         command_timer: Some(timer),
@@ -656,27 +612,9 @@ pub async fn s_handler(
     message: Message,
     query: Option<String>,
 ) -> Result<()> {
-    if !check_access_control(&bot, &message, "s").await {
+    let Some(user_id) = check_command_access_and_rate_limit(&bot, &message, "s").await else {
         return Ok(());
-    }
-
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok())
-        .unwrap_or_default();
-    if is_rate_limited(user_id) {
-        reply_with_retry(
-            &bot,
-            message.chat.id,
-            "You're sending commands too quickly. Please wait a moment before trying again.",
-            Some(message.id),
-            None,
-            None,
-        )
-        .await?;
-        return Ok(());
-    }
+    };
 
     let query_text = query
         .filter(|value| !value.trim().is_empty())

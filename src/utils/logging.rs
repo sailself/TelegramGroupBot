@@ -13,6 +13,7 @@ use crate::config::CONFIG;
 
 pub struct LoggingGuards {
     _file_guard: WorkerGuard,
+    _stdout_guard: WorkerGuard,
     _timing_guard: WorkerGuard,
     _json_file_guard: WorkerGuard,
     _json_timing_guard: WorkerGuard,
@@ -25,7 +26,7 @@ pub struct LogTail {
 }
 
 fn parse_log_level(value: &str) -> LevelFilter {
-    match value.trim().to_lowercase().as_str() {
+    match value.trim() {
         "trace" => LevelFilter::TRACE,
         "debug" => LevelFilter::DEBUG,
         "info" => LevelFilter::INFO,
@@ -44,6 +45,7 @@ pub fn init_logging() -> LoggingGuards {
 
     let file_appender = tracing_appender::rolling::daily(logs_dir, "bot.log");
     let (file_writer, file_guard) = tracing_appender::non_blocking(file_appender);
+    let (stdout_writer, stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
 
     let timing_appender = tracing_appender::rolling::daily(logs_dir, "timing.log");
     let (timing_writer, timing_guard) = tracing_appender::non_blocking(timing_appender);
@@ -61,7 +63,6 @@ pub fn init_logging() -> LoggingGuards {
         .with_target("bot.timing", LevelFilter::OFF)
         .with_target("hyper", LevelFilter::WARN)
         .with_target("hyper_util", LevelFilter::WARN)
-        .with_target("hyper_util::client::legacy::pool", LevelFilter::WARN)
         .with_target("reqwest", LevelFilter::WARN);
     let timing_filter = Targets::new()
         .with_default(LevelFilter::OFF)
@@ -72,7 +73,7 @@ pub fn init_logging() -> LoggingGuards {
         .with_ansi(false)
         .with_filter(general_filter.clone());
     let stdout_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stdout)
+        .with_writer(stdout_writer)
         .with_filter(general_filter.clone());
     let timing_layer = tracing_subscriber::fmt::layer()
         .with_writer(timing_writer)
@@ -97,6 +98,7 @@ pub fn init_logging() -> LoggingGuards {
 
     LoggingGuards {
         _file_guard: file_guard,
+        _stdout_guard: stdout_guard,
         _timing_guard: timing_guard,
         _json_file_guard: json_file_guard,
         _json_timing_guard: json_timing_guard,
@@ -125,25 +127,20 @@ fn find_latest_log_file(base_name: &str) -> io::Result<Option<PathBuf>> {
     let mut newest: Option<(SystemTime, PathBuf)> = None;
     for entry in fs::read_dir(logs_dir)? {
         let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with(base_name) {
+        if !name.to_string_lossy().starts_with(base_name) {
             continue;
         }
-
-        let modified = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         match &newest {
             Some((current_time, _)) if modified <= *current_time => {}
-            _ => newest = Some((modified, path)),
+            _ => newest = Some((modified, entry.path())),
         }
     }
 
@@ -170,7 +167,15 @@ fn tail_file_lines(path: &Path, max_lines: usize) -> io::Result<Vec<String>> {
         scanned += count;
         blocks.push(block);
     }
-    let bytes: Vec<u8> = blocks.into_iter().rev().flatten().collect();
+    let bytes: Vec<u8> = if blocks.len() == 1 {
+        blocks.pop().unwrap_or_default()
+    } else {
+        let mut combined = Vec::with_capacity(scanned);
+        for block in blocks.into_iter().rev() {
+            combined.extend_from_slice(&block);
+        }
+        combined
+    };
     let capped = position > 0 && scanned == MAX_SCAN && newlines <= max_lines;
     let start = if position > 0 {
         bytes

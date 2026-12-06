@@ -4,8 +4,6 @@
 use anyhow::Result;
 use serde_json::Value;
 
-use super::GeminiResponse;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum GeminiTextResponseError {
     #[error("Gemini returned an incomplete response ({reason}); single-hop generation stopped")]
@@ -122,31 +120,11 @@ pub(super) fn validate_text_response(response: &Value, allow_tools: bool) -> Res
     Ok(())
 }
 
-pub(super) fn remove_thought_parts(response: &mut Value) {
-    if let Some(candidates) = response.get_mut("candidates").and_then(Value::as_array_mut) {
-        for candidate in candidates {
-            if let Some(parts) = candidate
-                .pointer_mut("/content/parts")
-                .and_then(Value::as_array_mut)
-            {
-                parts.retain(|part| part.get("thought").and_then(Value::as_bool) != Some(true));
-            }
-        }
-    }
-}
-
-pub(super) fn decode_text_response(mut response: Value) -> Result<GeminiResponse> {
-    validate_text_response(&response, false)?;
-    remove_thought_parts(&mut response);
-    serde_json::from_value(response).map_err(|_| GeminiTextResponseError::Invalid.into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::llm::gemini::{
-        decode_gemini_turn, extract_text_from_response, extract_text_from_response_value,
-        gemini_error_allows_model_fallback,
+        decode_gemini_turn, extract_text_from_response_value, gemini_error_allows_model_fallback,
     };
     use serde_json::json;
 
@@ -167,12 +145,11 @@ mod tests {
                 "finishMessage": "private-provider-message",
                 "content": {"role": "model", "parts": [{"text": "unfinished answer"}]}
             }]});
-            let error = decode_text_response(response.clone()).unwrap_err();
+            let error = validate_text_response(&response, false).unwrap_err();
             assert!(error.is::<GeminiTextResponseError>(), "{reason}");
             assert!(!error.to_string().contains("private"));
             assert!(!gemini_error_allows_model_fallback(&error));
             assert!(decode_gemini_turn(&response).is_err());
-            assert!(validate_text_response(&response, false).is_err());
         }
         let blocked = json!({"promptFeedback": {"blockReason": "SAFETY"}});
         assert_eq!(
@@ -195,13 +172,12 @@ mod tests {
                 {"thought": true, "executableCode": {"code": "private code"}}
             ]}}]}),
         ] {
-            assert!(decode_text_response(response.clone()).is_err());
             assert!(decode_gemini_turn(&response).is_err());
             assert!(validate_text_response(&response, false).is_err());
         }
         let checkpoint = json!({"candidates": [{"continuationToken": "private",
             "content": {"parts": [{"text": "partial"}]}}]});
-        assert!(decode_text_response(checkpoint).is_err());
+        assert!(validate_text_response(&checkpoint, false).is_err());
     }
 
     #[test]
@@ -212,19 +188,14 @@ mod tests {
                 {"text": "answer", "thoughtSignature": "signed-answer"}
             ]
         }}]});
-        assert_eq!(
-            extract_text_from_response(decode_text_response(response.clone()).unwrap()),
-            "answer"
-        );
+        assert!(validate_text_response(&response, false).is_ok());
         assert_eq!(extract_text_from_response_value(&response), "answer");
         let turn = decode_gemini_turn(&response).unwrap();
         assert_eq!(turn.text, "answer");
         assert_eq!(turn.transcript[0], response["candidates"][0]["content"]);
         let legacy = json!({"candidates": [{"content": {"parts": [{"text": "legacy"}]}}]});
-        assert_eq!(
-            extract_text_from_response(decode_text_response(legacy).unwrap()),
-            "legacy"
-        );
+        assert!(validate_text_response(&legacy, false).is_ok());
+        assert_eq!(extract_text_from_response_value(&legacy), "legacy");
     }
 
     #[test]

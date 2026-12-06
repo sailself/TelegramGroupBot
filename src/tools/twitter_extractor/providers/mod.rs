@@ -159,6 +159,59 @@ impl TryFrom<&Config> for TwitterFetchConfig {
     }
 }
 
+pub(super) fn provider_error(
+    provider: TwitterProvider,
+    kind: ProviderErrorKind,
+    detail: &str,
+    status: Option<reqwest::StatusCode>,
+) -> ProviderError {
+    ProviderError {
+        provider,
+        kind,
+        status,
+        detail: detail.to_owned(),
+    }
+}
+
+pub(super) fn trace_quote_omitted(
+    provider: TwitterProvider,
+    identity: &crate::tools::twitter_extractor::url::XStatusIdentity,
+    category: ProviderErrorKind,
+) {
+    tracing::debug!(
+        target: "tools.twitter",
+        provider = provider.as_str(),
+        status_id = %identity.id,
+        category = category.as_str(),
+        "Twitter quote omitted"
+    );
+}
+
+pub(super) fn build_validated_endpoint(
+    provider: TwitterProvider,
+    base: &Url,
+    identity: &crate::tools::twitter_extractor::url::XStatusIdentity,
+    suffix: &str,
+) -> std::result::Result<Url, ProviderError> {
+    if identity.id.is_empty() || !identity.id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(provider_error(
+            provider,
+            ProviderErrorKind::Incomplete,
+            "requested status ID was invalid",
+            None,
+        ));
+    }
+    let mut endpoint = base.clone();
+    let base_path = endpoint.path().trim_end_matches('/');
+    let mut path = String::with_capacity(base_path.len() + suffix.len());
+    path.push_str(base_path);
+    path.push_str(suffix);
+    endpoint.set_path(&path);
+    endpoint.set_query(None);
+    endpoint.set_fragment(None);
+    Ok(endpoint)
+}
+
 pub(crate) async fn read_limited_body(
     provider: TwitterProvider,
     response: Response,

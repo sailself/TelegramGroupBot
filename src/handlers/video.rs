@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::Result;
+use futures_util::stream::{self, StreamExt};
 use teloxide::prelude::*;
 use teloxide::types::{
     ChatAction, FileId, InputFile, MediaGroupId, MessageId, ParseMode, ReplyParameters,
@@ -14,7 +15,9 @@ use teloxide::types::{
 use tracing::{info, warn};
 
 use crate::config::CONFIG;
-use crate::handlers::access::{check_access_control, is_rate_limited};
+use crate::handlers::access::{
+    check_access_control, check_command_access_and_rate_limit, check_rate_limited, message_user_id,
+};
 use crate::handlers::enrichment::generation_telegraph_context;
 use crate::handlers::media::{get_file_url, is_vid2_image_document, rich_media_kind};
 use crate::llm::audit::create_command_audit_context;
@@ -139,17 +142,24 @@ struct VidInput {
     mime_type: Option<String>,
 }
 
+fn has_ascii_extension(file_name: Option<&str>, exts: &[&str]) -> bool {
+    file_name
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(_, ext)| {
+            exts.iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        })
+}
+
 fn document_kind(mime_type: Option<&str>, file_name: Option<&str>) -> Option<MediaKind> {
     match mime_type {
         Some(mime) if mime.starts_with("image/") => return Some(MediaKind::Image),
         Some(mime) if mime.starts_with("video/") => return Some(MediaKind::Video),
         _ => {}
     }
-    let name = file_name?.to_ascii_lowercase();
-    let has_suffix = |suffixes: &[&str]| suffixes.iter().any(|suffix| name.ends_with(suffix));
-    if has_suffix(&[".jpg", ".jpeg", ".png", ".webp"]) {
+    if has_ascii_extension(file_name, &["jpg", "jpeg", "png", "webp"]) {
         Some(MediaKind::Image)
-    } else if has_suffix(&[".mp4", ".mov", ".webm"]) {
+    } else if has_ascii_extension(file_name, &["mp4", "mov", "webm"]) {
         Some(MediaKind::Video)
     } else {
         None
@@ -265,27 +275,32 @@ fn vid_inputs(
 }
 
 async fn download_vid_inputs(bot: &Bot, inputs: &[VidInput]) -> Result<Vec<MediaFile>> {
-    let mut files = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        let bytes = match get_file_url(bot, &input.file_id).await {
-            Ok(url) => download_media(&url).await,
-            Err(error) => {
-                warn!("Could not resolve a /vid input file: {error}");
-                None
+    let mut downloads = stream::iter(inputs.iter().cloned())
+        .map(|input| async move {
+            let bytes = match get_file_url(bot, &input.file_id).await {
+                Ok(url) => download_media(&url).await,
+                Err(error) => {
+                    warn!("Could not resolve a /vid input file: {error}");
+                    None
+                }
             }
-        }
-        .ok_or_else(|| {
-            VideoGenerationError(
-                "an attached file could not be downloaded from Telegram, which serves bots files of up to 20 MB"
-                    .to_string(),
-            )
-        })?;
-        let mime_type = input
-            .mime_type
-            .clone()
-            .or_else(|| detect_mime_type(&bytes))
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-        files.push(MediaFile::new(bytes, mime_type, input.kind, None));
+            .ok_or_else(|| {
+                VideoGenerationError(
+                    "an attached file could not be downloaded from Telegram, which serves bots files of up to 20 MB"
+                        .to_string(),
+                )
+            })?;
+            let mime_type = input
+                .mime_type
+                .clone()
+                .or_else(|| detect_mime_type(&bytes))
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            Ok::<MediaFile, anyhow::Error>(MediaFile::new(bytes, mime_type, input.kind, None))
+        })
+        .buffered(4);
+    let mut files = Vec::with_capacity(inputs.len());
+    while let Some(file) = downloads.next().await {
+        files.push(file?);
     }
     Ok(files)
 }
@@ -293,12 +308,12 @@ async fn download_vid_inputs(bot: &Bot, inputs: &[VidInput]) -> Result<Vec<Media
 async fn send_generated_video(
     bot: &Bot,
     chat_id: ChatId,
-    video_bytes: &[u8],
+    video_bytes: Vec<u8>,
     reply_to: MessageId,
 ) -> Result<Message> {
+    let input = InputFile::memory(bytes::Bytes::from(video_bytes)).file_name("video.mp4");
     retry_telegram("send_video", || {
-        let input = InputFile::memory(video_bytes.to_vec()).file_name("video.mp4");
-        bot.send_video(chat_id, input)
+        bot.send_video(chat_id, input.clone())
             .reply_parameters(ReplyParameters::new(reply_to))
     })
     .await
@@ -327,19 +342,8 @@ pub async fn vid_handler(
         .await?;
         return Ok(());
     }
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok())
-        .unwrap_or_default();
-    if is_rate_limited(user_id) {
-        send_message_with_retry(
-            &bot,
-            message.chat.id,
-            "Rate limit exceeded. Please try again later.",
-            Some(message.id),
-        )
-        .await?;
+    let user_id = message_user_id(&message);
+    if check_rate_limited(&bot, &message, user_id).await {
         return Ok(());
     }
     let (task, prompt) = match vid_request_text(&message, &rich) {
@@ -378,8 +382,11 @@ pub async fn vid_handler(
                 .map_err(|reason| VideoGenerationError(reason.to_string()))?;
             let count = |kind| inputs.iter().filter(|input| input.kind == kind).count();
             check_video_input_counts(count(MediaKind::Image), count(MediaKind::Video))?;
-            let media = download_vid_inputs(&bot, &inputs).await?;
-            let prompt = video_model_prompt(&message, &prompt).await;
+            let (media, prompt) = tokio::join!(
+                download_vid_inputs(&bot, &inputs),
+                video_model_prompt(&message, &prompt),
+            );
+            let media = media?;
 
             let video = generate_video_with_omni(
                 VideoGenerationRequest {
@@ -390,7 +397,7 @@ pub async fn vid_handler(
                 audit.as_ref(),
             )
             .await?;
-            send_generated_video(&bot, message.chat.id, &video, message.id).await?;
+            send_generated_video(&bot, message.chat.id, video, message.id).await?;
             edit_message_text_with_retry(
                 &bot,
                 message.chat.id,
@@ -416,15 +423,12 @@ fn attached_image(message: &Message) -> Result<Option<FileId>, &'static str> {
         return Ok(None);
     };
     let mime = document.mime_type.as_ref().map(|mime| mime.essence_str());
-    let name = document
-        .file_name
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
     if is_vid2_image_document(document) {
         return Ok(Some(document.file.id.clone()));
     }
-    if mime.is_some_and(|mime| mime.starts_with("image/")) || name.ends_with(".gif") {
+    if mime.is_some_and(|mime| mime.starts_with("image/"))
+        || has_ascii_extension(document.file_name.as_deref(), &["gif"])
+    {
         return Err("Input images must be JPEG, PNG, or WebP.");
     }
     Ok(None)
@@ -602,22 +606,10 @@ pub async fn vid2_handler(
     _prompt: Option<String>,
     rich: RichUpdate,
 ) -> Result<()> {
-    if !check_access_control(&bot, &message, "vid2").await {
-        return Ok(());
-    }
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok())
-        .unwrap_or_default();
-    if is_rate_limited(user_id) {
-        send_message_with_retry(
-            &bot,
-            message.chat.id,
-            "Rate limit exceeded. Please try again later.",
-            Some(message.id),
-        )
-        .await?;
+    if check_command_access_and_rate_limit(&bot, &message, "vid2")
+        .await
+        .is_none()
+    {
         return Ok(());
     }
     if !CONFIG.vid2_api_available() {
@@ -677,18 +669,18 @@ pub async fn vid2_handler(
             let model_prompt = video_model_prompt(&message, &prompt).await;
             let (phases, reporter) = start_phase_reporter(bot.clone(), message.chat.id, status.id);
             let sources = async {
+                let bot = &bot;
                 if !images.is_empty() {
                     phases.send_replace(Vid2Phase::PreparingImage);
                 }
-                let mut sources = Vec::with_capacity(images.len());
-                for (index, image) in images.iter().enumerate() {
-                    let url = get_file_url(&bot, image).await.map_err(|_| {
-                        Vid2Error::Generation(format!(
-                            "could not retrieve image {} from Telegram",
-                            index + 1
-                        ))
-                    })?;
-                    let source =
+                let mut downloads = stream::iter(images.into_iter().enumerate())
+                    .map(|(index, image)| async move {
+                        let url = get_file_url(bot, &image).await.map_err(|_| {
+                            Vid2Error::Generation(format!(
+                                "could not retrieve image {} from Telegram",
+                                index + 1
+                            ))
+                        })?;
                         download_source_image(&url, CONFIG.vid2.request_timeout_secs, options.mode)
                             .await
                             .map_err(|error| match (options.mode, error) {
@@ -696,8 +688,12 @@ pub async fn vid2_handler(
                                     Vid2Error::Generation(format!("image {}: {detail}", index + 1))
                                 }
                                 (_, error) => error,
-                            })?;
-                    sources.push(source);
+                            })
+                    })
+                    .buffered(4);
+                let mut sources = Vec::new();
+                while let Some(source) = downloads.next().await {
+                    sources.push(source?);
                 }
                 Ok(sources)
             };

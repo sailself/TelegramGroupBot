@@ -6,6 +6,7 @@
 use anyhow::Result;
 use serde_json::{json, Value};
 
+use crate::agents::common::fence;
 use crate::agents::qc::{
     compose_final_answer, fence_user_question, QcAgentOutcome, QcPipelineResult, QcRequest,
 };
@@ -13,7 +14,7 @@ use crate::config::CONFIG;
 use crate::llm::gemini::call_gemini_with_tool_runtime;
 use crate::llm::tool_runtime::ToolRuntime;
 use crate::utils::progress::ProgressReporter;
-use crate::utils::text::{neutralize_closing_tag, truncate_for_log};
+use crate::utils::text::truncate_for_log;
 
 // ---------------------------------------------------------------------------
 // Analytics lane
@@ -61,31 +62,42 @@ fn bounded_analytics_result(result: &Value, max_chars: usize) -> Result<Value> {
         "note": result.get("note").cloned().unwrap_or(Value::Null)
     });
 
-    if bounded.to_string().chars().count() > max_chars {
+    fn digit_len(n: usize) -> isize {
+        if n == 0 {
+            1
+        } else {
+            (n.ilog10() as isize) + 1
+        }
+    }
+
+    let mut current_chars = bounded.to_string().chars().count() as isize;
+    if current_chars > max_chars as isize {
         return Err(anyhow::anyhow!(
             "analytics query and coverage exceed the composition budget"
         ));
     }
 
-    for row in rows {
-        bounded["rows"]
-            .as_array_mut()
-            .expect("bounded analytics rows must be an array")
-            .push(row.clone());
-        let returned = bounded["rows"].as_array().map_or(0, Vec::len);
-        bounded["returned_row_count"] = json!(returned);
-        bounded["omitted_row_count"] = json!(total_rows - returned);
-        if bounded.to_string().chars().count() > max_chars {
-            bounded["rows"]
-                .as_array_mut()
-                .expect("bounded analytics rows must be an array")
-                .pop();
-            let returned = bounded["rows"].as_array().map_or(0, Vec::len);
-            bounded["returned_row_count"] = json!(returned);
-            bounded["omitted_row_count"] = json!(total_rows - returned);
+    let mut accepted = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let returned_before = idx;
+        let returned_after = idx + 1;
+        let row_chars = row.to_string().chars().count() as isize;
+        let comma = if returned_before > 0 { 1 } else { 0 };
+        let delta = row_chars
+            + comma
+            + (digit_len(returned_after) - digit_len(returned_before))
+            + (digit_len(total_rows - returned_after) - digit_len(total_rows - returned_before));
+        if current_chars + delta > max_chars as isize {
             break;
         }
+        current_chars += delta;
+        accepted.push(row.clone());
     }
+
+    let returned = accepted.len();
+    bounded["rows"] = Value::Array(accepted);
+    bounded["returned_row_count"] = json!(returned);
+    bounded["omitted_row_count"] = json!(total_rows - returned);
 
     Ok(bounded)
 }
@@ -177,7 +189,6 @@ pub(super) async fn run_analytics_lane(
         used += len;
         block.push_str(&line);
     }
-    let block = neutralize_closing_tag(&block, "chat_analytics_results");
 
     // Surface up to 3 representative messages the model fetched, so it can quote one
     // (with a verified link). Counts still come ONLY from <chat_analytics_results>.
@@ -226,14 +237,14 @@ pub(super) async fn run_analytics_lane(
 /// User message for the analytics compose step: the fenced question, the
 /// authoritative `<chat_analytics_results>` block, and optional examples.
 fn build_analytics_input(query: &str, results_block: &str, examples_block: &str) -> String {
-    let results = neutralize_closing_tag(results_block, "chat_analytics_results");
     let mut user_content = format!(
-        "{}\n\n<chat_analytics_results>\n{results}\n</chat_analytics_results>",
-        fence_user_question(query)
+        "{}\n\n{}",
+        fence_user_question(query),
+        fence("chat_analytics_results", results_block)
     );
     if !examples_block.is_empty() {
-        let ex = neutralize_closing_tag(examples_block, "chat_examples");
-        user_content.push_str(&format!("\n\n<chat_examples>\n{ex}\n</chat_examples>"));
+        user_content.push_str("\n\n");
+        user_content.push_str(&fence("chat_examples", examples_block));
     }
     user_content
 }

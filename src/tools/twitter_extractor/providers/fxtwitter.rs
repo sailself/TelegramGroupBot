@@ -5,8 +5,8 @@ use serde::Deserialize;
 use url::Url;
 
 use super::{
-    fetch_and_parse, ProviderError, ProviderErrorKind, ProviderFetch, TwitterFetchConfig,
-    TwitterProvider, TWITTER_USER_AGENT,
+    build_validated_endpoint, fetch_and_parse, provider_error, trace_quote_omitted, ProviderError,
+    ProviderErrorKind, ProviderFetch, TwitterFetchConfig, TwitterProvider, TWITTER_USER_AGENT,
 };
 use crate::tools::twitter_extractor::model::{
     is_usable_direct_video_url, is_usable_pbs_image_url, parse_allowed_media_url,
@@ -99,12 +99,7 @@ fn error(
     detail: &str,
     status: Option<reqwest::StatusCode>,
 ) -> ProviderError {
-    ProviderError {
-        provider: TwitterProvider::FxTwitter,
-        kind,
-        status,
-        detail: detail.to_owned(),
-    }
+    provider_error(TwitterProvider::FxTwitter, kind, detail, status)
 }
 
 pub(crate) fn parse(body: &[u8], identity: &XStatusIdentity) -> Result<XPost, ProviderError> {
@@ -180,19 +175,27 @@ fn map_quote(
     let quote: FxQuoteStatus = match serde_json::from_str(raw_quote.get()) {
         Ok(quote) => quote,
         Err(_) => {
-            trace_quote_omitted(identity, ProviderErrorKind::Decode);
+            trace_quote_omitted(
+                TwitterProvider::FxTwitter,
+                identity,
+                ProviderErrorKind::Decode,
+            );
             return None;
         }
     };
     let (media, advertised) = match map_media(quote.media) {
         Ok(media) => media,
         Err(error) => {
-            trace_quote_omitted(identity, error.kind);
+            trace_quote_omitted(TwitterProvider::FxTwitter, identity, error.kind);
             return None;
         }
     };
     if advertised && media.is_empty() {
-        trace_quote_omitted(identity, ProviderErrorKind::Incomplete);
+        trace_quote_omitted(
+            TwitterProvider::FxTwitter,
+            identity,
+            ProviderErrorKind::Incomplete,
+        );
         return None;
     }
     let post = XPost {
@@ -210,20 +213,14 @@ fn map_quote(
         quote: None,
     };
     if validate_complete_post(&post).is_err() {
-        trace_quote_omitted(identity, ProviderErrorKind::Incomplete);
+        trace_quote_omitted(
+            TwitterProvider::FxTwitter,
+            identity,
+            ProviderErrorKind::Incomplete,
+        );
         return None;
     }
     Some(Box::new(post))
-}
-
-fn trace_quote_omitted(identity: &XStatusIdentity, category: ProviderErrorKind) {
-    tracing::debug!(
-        target: "tools.twitter",
-        provider = TwitterProvider::FxTwitter.as_str(),
-        status_id = %identity.id,
-        category = category.as_str(),
-        "Twitter quote omitted"
-    );
 }
 
 fn map_media(media: Option<FxMedia>) -> Result<(Vec<XMedia>, bool), ProviderError> {
@@ -294,20 +291,12 @@ pub(crate) async fn fetch(
     identity: &XStatusIdentity,
     timeout: Duration,
 ) -> Result<XPost, ProviderError> {
-    if identity.id.is_empty() || !identity.id.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(error(
-            ProviderErrorKind::Incomplete,
-            "requested status ID was invalid",
-            None,
-        ));
-    }
-    let mut endpoint = config.fxtwitter_api_base.clone();
-    let mut path = endpoint.path().trim_end_matches('/').to_owned();
-    path.push_str("/i/status/");
-    path.push_str(&identity.id);
-    endpoint.set_path(&path);
-    endpoint.set_query(None);
-    endpoint.set_fragment(None);
+    let endpoint = build_validated_endpoint(
+        TwitterProvider::FxTwitter,
+        &config.fxtwitter_api_base,
+        identity,
+        &format!("/i/status/{}", identity.id),
+    )?;
     let identity = identity.clone();
     fetch_and_parse(
         ProviderFetch {

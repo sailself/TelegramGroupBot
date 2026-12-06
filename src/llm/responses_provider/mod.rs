@@ -17,7 +17,7 @@ use payload::{
     build_native_codex_web_search_tool_from_record, build_responses_system_prompt,
     build_responses_user_input, debug_model_label, generate_session_id,
 };
-use sse::{extract_response_output_items, extract_response_text};
+use sse::{extract_response_text, response_output_items_slice};
 use tool_loop::responses_completion_with_tool_runtime;
 use transport::{build_request_details, call_provider_api, CodexTurnState, ResponsesApiResult};
 
@@ -30,29 +30,18 @@ pub async fn call_responses_provider(
     user_content: &str,
     model_config: &ThirdPartyModelConfig,
     response_title: &str,
-    image_data_list: &[Vec<u8>],
+    image_data_list: &[&[u8]],
     tools: Option<&mut ToolRuntime>,
     audit_context: Option<&LlmAuditContext>,
     reasoning_override: Option<&str>,
     explicit_codex: Option<&ResolvedExplicitCodexModel>,
-    pinned_codex_metadata: bool,
     codex_prompt_style: crate::llm::CodexPromptStyle,
 ) -> Result<String> {
-    let identity = if pinned_codex_metadata {
-        CodexRequestIdentity::resolve_pinned(
-            model_config,
-            explicit_codex.map(|explicit| &explicit.record),
-            reasoning_override,
-        )?
-    } else {
-        crate::llm::runtime_models::ensure_selected_codex_model_metadata_current(model_config)
-            .await?;
-        CodexRequestIdentity::resolve(
-            model_config,
-            explicit_codex.map(|explicit| &explicit.record),
-            reasoning_override,
-        )?
-    };
+    let identity = CodexRequestIdentity::resolve_pinned(
+        model_config,
+        explicit_codex.map(|explicit| &explicit.record),
+        reasoning_override,
+    )?;
     let model_label = debug_model_label(model_config);
     let input_items = build_responses_user_input(user_content, image_data_list);
     let operation = format!("{}:{}", model_config.provider.as_str(), response_title);
@@ -81,7 +70,7 @@ pub async fn call_responses_provider(
             response,
             metadata: _,
         } = call_provider_api(&details, audit_context, &operation, &mut turn_state).await?;
-        return Ok(extract_response_text(&extract_response_output_items(
+        return Ok(extract_response_text(response_output_items_slice(
             &response,
         )));
     };

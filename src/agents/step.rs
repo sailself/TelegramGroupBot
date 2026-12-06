@@ -56,44 +56,73 @@ impl StepModel {
 /// `GEMINI_LITE_MODEL`, and other providers reuse the final model as-is.
 pub async fn resolve_step_model(final_model: &ResolvedTextModel) -> Result<StepModel> {
     let final_model_id = final_model.model_id();
-    let mut snapshot = ModelCatalogSnapshot::load();
-    let lookup = |id: &str| {
-        if id == final_model_id {
-            final_model.config().cloned()
-        } else {
-            snapshot.config(id).cloned()
-        }
-    };
-    let mut step_model = resolve_step_model_value(
-        step_model_setting(
-            &CONFIG.agents.step_model,
-            snapshot.codex_quota_until.is_some(),
+    let step_model = if CONFIG.agents.step_model.trim().is_empty() {
+        let lookup = |id: &str| {
+            (id == final_model_id)
+                .then(|| final_model.config().cloned())
+                .flatten()
+        };
+        let mut step_model = resolve_step_model_value(
+            "",
+            &CONFIG.agents.step_reasoning,
+            final_model_id,
+            &CONFIG.gemini.lite_model,
+            &CONFIG.gemini.model,
+            CONFIG.gemini_api_available(),
             lookup,
-        ),
-        &CONFIG.agents.step_reasoning,
-        final_model_id,
-        &CONFIG.gemini.lite_model,
-        &CONFIG.gemini.model,
-        CONFIG.gemini_api_available(),
-        lookup,
-    )?;
-    if let StepModel::ThirdParty {
-        config,
-        explicit_codex,
-        ..
-    } = &mut step_model
-    {
-        if config.id == final_model_id {
-            *explicit_codex = final_model.explicit_codex().cloned().map(Box::new);
-        } else if snapshot.config(&config.id).is_some() {
-            let resolved = ResolvedTextModel::prepare(&config.id, &mut snapshot, None).await?;
-            *config = resolved
-                .config()
-                .expect("resolved third-party step config")
-                .clone();
-            *explicit_codex = resolved.explicit_codex().cloned().map(Box::new);
+        )?;
+        if let StepModel::ThirdParty {
+            config,
+            explicit_codex,
+            ..
+        } = &mut step_model
+        {
+            if config.id == final_model_id {
+                *explicit_codex = final_model.explicit_codex().cloned().map(Box::new);
+            }
         }
-    }
+        step_model
+    } else {
+        let mut snapshot = ModelCatalogSnapshot::load();
+        let lookup = |id: &str| {
+            if id == final_model_id {
+                final_model.config().cloned()
+            } else {
+                snapshot.config(id).cloned()
+            }
+        };
+        let mut step_model = resolve_step_model_value(
+            step_model_setting(
+                &CONFIG.agents.step_model,
+                snapshot.codex_quota_until.is_some(),
+                lookup,
+            ),
+            &CONFIG.agents.step_reasoning,
+            final_model_id,
+            &CONFIG.gemini.lite_model,
+            &CONFIG.gemini.model,
+            CONFIG.gemini_api_available(),
+            lookup,
+        )?;
+        if let StepModel::ThirdParty {
+            config,
+            explicit_codex,
+            ..
+        } = &mut step_model
+        {
+            if config.id == final_model_id {
+                *explicit_codex = final_model.explicit_codex().cloned().map(Box::new);
+            } else if snapshot.config(&config.id).is_some() {
+                let resolved = ResolvedTextModel::prepare(&config.id, &mut snapshot, None).await?;
+                *config = resolved
+                    .config()
+                    .expect("resolved third-party step config")
+                    .clone();
+                *explicit_codex = resolved.explicit_codex().cloned().map(Box::new);
+            }
+        }
+        step_model
+    };
 
     debug!(
         "agent step model resolved: {} (final model {})",
@@ -228,7 +257,7 @@ fn pick_gemini_step_model(lite: &str, standard: &str) -> Result<String> {
 
 /// Per-call reasoning overrides only mean something to Responses-provider
 /// models; other providers get `None` so the request payload is untouched.
-fn responses_reasoning(
+pub(crate) fn responses_reasoning(
     config: &ThirdPartyModelConfig,
     reasoning: Option<String>,
 ) -> Option<String> {
@@ -309,8 +338,7 @@ pub async fn call_step_text(request: StepCallRequest<'_>) -> Result<String> {
                     crate::llm::CodexPromptStyle::TaskSpecific,
                 )
                 .with_reasoning_override(reasoning_override.as_deref())
-                .with_explicit_codex_model(explicit_codex.as_deref())
-                .with_pinned_codex_metadata(),
+                .with_explicit_codex_model(explicit_codex.as_deref()),
             )
             .await
         }

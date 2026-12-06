@@ -5,9 +5,11 @@
 //! goes through `crate::utils::text::escape_html` so raw HTML in the input
 //! can never reach Telegram unescaped.
 
+use std::fmt::Write as _;
+
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 
-use crate::utils::text::escape_html;
+use crate::utils::text::push_escaped_html;
 
 /// Accumulates the rows of a Markdown table while it is being walked so it
 /// can be rendered as a `|`-aligned grid inside a single `<pre>` block.
@@ -26,7 +28,6 @@ struct Renderer {
     out: String,
     list_stack: Vec<Option<u64>>,
     buffer_stack: Vec<String>,
-    link_url_stack: Vec<String>,
     table: Option<TableAccumulator>,
     /// True from `Tag::Table`'s start to its end. Telegram's `<pre>` (which
     /// a table renders inside) cannot itself contain nested entities, so
@@ -36,12 +37,11 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn new() -> Self {
+    fn new(capacity: usize) -> Self {
         Self {
-            out: String::new(),
+            out: String::with_capacity(capacity),
             list_stack: Vec::new(),
             buffer_stack: Vec::new(),
-            link_url_stack: Vec::new(),
             table: None,
             in_table: false,
         }
@@ -66,8 +66,7 @@ impl Renderer {
     }
 
     fn push_text(&mut self, text: &str) {
-        let escaped = escape_html(text);
-        self.sink().push_str(&escaped);
+        push_escaped_html(self.sink(), text);
     }
 
     fn push_raw(&mut self, text: &str) {
@@ -86,8 +85,10 @@ impl Renderer {
                 if self.in_table {
                     self.push_text(&text);
                 } else {
-                    let wrapped = format!("<code>{}</code>", escape_html(&text));
-                    self.sink().push_str(&wrapped);
+                    let sink = self.sink();
+                    sink.push_str("<code>");
+                    push_escaped_html(sink, &text);
+                    sink.push_str("</code>");
                 }
             }
             Event::SoftBreak | Event::HardBreak => self.push_raw("\n"),
@@ -107,10 +108,7 @@ impl Renderer {
             Tag::Paragraph => {}
             Tag::Heading(..) => self.push_raw("<b>"),
             Tag::BlockQuote => self.push_raw("<blockquote>"),
-            Tag::CodeBlock(kind) => {
-                let tag = code_block_open_tag(&kind);
-                self.push_raw(&tag);
-            }
+            Tag::CodeBlock(kind) => push_code_block_open_tag(self.sink(), &kind),
             Tag::List(start) => {
                 self.ensure_newline();
                 self.list_stack.push(start);
@@ -118,16 +116,24 @@ impl Renderer {
             Tag::Item => {
                 self.ensure_newline();
                 let depth = self.list_stack.len().saturating_sub(1);
-                let indent = "  ".repeat(depth);
-                let marker = match self.list_stack.last_mut() {
+                let next_number = match self.list_stack.last_mut() {
                     Some(Some(number)) => {
-                        let rendered = format!("{}. ", number);
+                        let current = *number;
                         *number += 1;
-                        rendered
+                        Some(current)
                     }
-                    _ => "• ".to_string(),
+                    _ => None,
                 };
-                self.push_raw(&format!("{indent}{marker}"));
+                let sink = self.sink();
+                for _ in 0..depth {
+                    sink.push_str("  ");
+                }
+                match next_number {
+                    Some(number) => {
+                        let _ = write!(sink, "{number}. ");
+                    }
+                    None => sink.push_str("• "),
+                }
             }
             Tag::Emphasis => {
                 if !self.in_table {
@@ -144,17 +150,14 @@ impl Renderer {
                     self.push_raw("<s>");
                 }
             }
-            Tag::Link(_, dest_url, _) => {
-                self.link_url_stack.push(dest_url.to_string());
+            Tag::Link(..) | Tag::Image(..) | Tag::TableCell => {
                 self.buffer_stack.push(String::new());
             }
-            Tag::Image(..) => self.buffer_stack.push(String::new()),
             Tag::Table(_) => {
                 self.table = Some(TableAccumulator::default());
                 self.in_table = true;
             }
             Tag::TableHead | Tag::TableRow => {}
-            Tag::TableCell => self.buffer_stack.push(String::new()),
             _ => {}
         }
     }
@@ -188,24 +191,40 @@ impl Renderer {
                     self.push_raw("</s>");
                 }
             }
-            Tag::Link(..) => {
+            Tag::Link(_, url, _) => {
                 let text = self.buffer_stack.pop().unwrap_or_default();
-                let url = self.link_url_stack.pop().unwrap_or_default();
-                let escaped_url = escape_html(&url);
-                let rendered = if self.in_table {
+                let in_table = self.in_table;
+                let sink = self.sink();
+                if in_table {
                     // <pre> cannot contain a nested <a>, so every link
                     // (regardless of scheme) flattens to plain text here.
-                    if text == escaped_url {
-                        text
+                    sink.push_str(&text);
+                    // Only compare raw unescaped text == escaped url cleanly when needed:
+                    let url_start = sink.len();
+                    push_escaped_html(sink, &url);
+                    if text == sink[url_start..] {
+                        sink.truncate(url_start);
                     } else {
-                        format!("{} ({})", text, escaped_url)
+                        let escaped_len = sink.len() - url_start;
+                        let mut escaped_url = sink.split_off(url_start);
+                        debug_assert_eq!(escaped_url.len(), escaped_len);
+                        sink.push_str(" (");
+                        sink.push_str(&escaped_url);
+                        sink.push(')');
+                        escaped_url.clear();
                     }
                 } else if allowed_link_scheme(&url) {
-                    format!("<a href=\"{}\">{}</a>", escaped_url, text)
+                    sink.push_str("<a href=\"");
+                    push_escaped_html(sink, &url);
+                    sink.push_str("\">");
+                    sink.push_str(&text);
+                    sink.push_str("</a>");
                 } else {
-                    format!("{} ({})", text, escaped_url)
-                };
-                self.push_raw(&rendered);
+                    sink.push_str(&text);
+                    sink.push_str(" (");
+                    push_escaped_html(sink, &url);
+                    sink.push(')');
+                }
             }
             Tag::Image(..) => {
                 let alt = self.buffer_stack.pop().unwrap_or_default();
@@ -213,9 +232,10 @@ impl Renderer {
             }
             Tag::Table(_) => {
                 if let Some(table) = self.table.take() {
-                    let grid = render_table(&table.rows);
-                    let wrapped = format!("<pre>{grid}</pre>\n\n");
-                    self.push_raw(&wrapped);
+                    let sink = self.sink();
+                    sink.push_str("<pre>");
+                    write_table(&table.rows, sink);
+                    sink.push_str("</pre>\n\n");
                 }
                 self.in_table = false;
             }
@@ -238,15 +258,17 @@ impl Renderer {
 
 /// The opening `<pre><code>` tag for a code block, with a `language-*` class
 /// only when the fence declares one (indented code blocks never do).
-fn code_block_open_tag(kind: &CodeBlockKind) -> String {
+fn push_code_block_open_tag(dst: &mut String, kind: &CodeBlockKind) {
     let lang = match kind {
         CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or(""),
         CodeBlockKind::Indented => "",
     };
     if lang.is_empty() {
-        "<pre><code>".to_string()
+        dst.push_str("<pre><code>");
     } else {
-        format!("<pre><code class=\"language-{}\">", escape_html(lang))
+        dst.push_str("<pre><code class=\"language-");
+        push_escaped_html(dst, lang);
+        dst.push_str("\">");
     }
 }
 
@@ -254,17 +276,29 @@ fn code_block_open_tag(kind: &CodeBlockKind) -> String {
 /// (e.g. `javascript:`) is flattened to plain text by the caller.
 fn allowed_link_scheme(url: &str) -> bool {
     match url.find(':') {
-        Some(idx) => matches!(
-            url[..idx].to_ascii_lowercase().as_str(),
-            "http" | "https" | "tg"
-        ),
+        Some(idx) => {
+            let scheme = &url[..idx];
+            scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("https")
+                || scheme.eq_ignore_ascii_case("tg")
+        }
         None => false,
     }
 }
 
+fn trim_in_place(mut s: String) -> String {
+    let trimmed_end = s.trim_end().len();
+    s.truncate(trimmed_end);
+    let leading = s.len() - s.trim_start().len();
+    if leading > 0 {
+        s.drain(..leading);
+    }
+    s
+}
+
 /// Plain text for fallback; omit destinations when measuring visible text.
 pub fn markdown_to_plain_text(input: &str, include_link_destinations: bool) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(input.len());
     for event in Parser::new_ext(
         input,
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
@@ -274,7 +308,7 @@ pub fn markdown_to_plain_text(input: &str, include_link_destinations: bool) -> S
             Event::SoftBreak | Event::HardBreak => out.push('\n'),
             Event::Start(Tag::Item) => out.push_str("• "),
             Event::End(Tag::Link(_, url, _)) if include_link_destinations => {
-                out.push_str(&format!(" ({url})"))
+                let _ = write!(out, " ({url})");
             }
             Event::End(
                 Tag::Paragraph
@@ -291,14 +325,14 @@ pub fn markdown_to_plain_text(input: &str, include_link_destinations: bool) -> S
             _ => {}
         }
     }
-    out.trim().to_string()
+    trim_in_place(out)
 }
 
 /// Render a Markdown table as a monospace, `|`-aligned grid meant to sit
 /// inside a `<pre>` block (Telegram has no native table markup).
-fn render_table(rows: &[Vec<String>]) -> String {
+fn write_table(rows: &[Vec<String>], out: &mut String) {
     if rows.is_empty() {
-        return String::new();
+        return;
     }
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut widths = vec![0usize; columns];
@@ -308,21 +342,32 @@ fn render_table(rows: &[Vec<String>]) -> String {
         }
     }
 
-    let mut lines = Vec::with_capacity(rows.len() + 1);
     for (row_index, row) in rows.iter().enumerate() {
-        let cells: Vec<String> = (0..columns)
-            .map(|index| {
-                let cell = row.get(index).map(String::as_str).unwrap_or("");
-                format!("{:width$}", cell, width = widths[index])
-            })
-            .collect();
-        lines.push(format!("| {} |", cells.join(" | ")));
+        if row_index > 0 {
+            out.push('\n');
+        }
+        out.push_str("| ");
+        for (index, width) in widths.iter().enumerate() {
+            if index > 0 {
+                out.push_str(" | ");
+            }
+            let cell = row.get(index).map(String::as_str).unwrap_or("");
+            let _ = write!(out, "{cell:width$}");
+        }
+        out.push_str(" |");
         if row_index == 0 {
-            let separators: Vec<String> = widths.iter().map(|width| "-".repeat(*width)).collect();
-            lines.push(format!("|-{}-|", separators.join("-|-")));
+            out.push_str("\n|-");
+            for (index, width) in widths.iter().enumerate() {
+                if index > 0 {
+                    out.push_str("-|-");
+                }
+                for _ in 0..*width {
+                    out.push('-');
+                }
+            }
+            out.push_str("-|");
         }
     }
-    lines.join("\n")
 }
 
 /// Render `input` (Markdown, as produced by an LLM or a static prompt) into
@@ -332,11 +377,11 @@ fn render_table(rows: &[Vec<String>]) -> String {
 pub fn markdown_to_telegram_html(input: &str) -> String {
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES;
     let parser = Parser::new_ext(input, options);
-    let mut renderer = Renderer::new();
+    let mut renderer = Renderer::new(input.len() + input.len() / 8);
     for event in parser {
         renderer.handle(event);
     }
-    renderer.out.trim().to_string()
+    trim_in_place(renderer.out)
 }
 
 #[cfg(test)]

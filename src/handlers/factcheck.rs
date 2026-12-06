@@ -8,7 +8,7 @@ use tracing::info;
 use crate::agents::factcheck::{run_factcheck_pipeline, FactcheckOutcome};
 use crate::agents::step::WallClock;
 use crate::config::CONFIG;
-use crate::handlers::access::{check_access_control, is_rate_limited};
+use crate::handlers::access::check_command_access_and_rate_limit;
 use crate::handlers::agent_model_picker::{
     announce_quota_stand_in, run_with_agent_model_choice, AgentModelRequest, ChosenAgentModel,
 };
@@ -141,22 +141,10 @@ pub async fn factcheck_handler(
     query: Option<String>,
     rich: crate::utils::telegram::rich_message::RichUpdate,
 ) -> Result<()> {
-    if !check_access_control(&bot, &message, "factcheck").await {
-        return Ok(());
-    }
-
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok())
-        .unwrap_or_default();
-    if is_rate_limited(user_id) {
-        bot.send_message(
-            message.chat.id,
-            "Rate limit exceeded. Please try again later.",
-        )
-        .reply_parameters(ReplyParameters::new(message.id))
-        .await?;
+    if check_command_access_and_rate_limit(&bot, &message, "factcheck")
+        .await
+        .is_none()
+    {
         return Ok(());
     }
     let heavy_permit = state.acquire_heavy_command_permit().await;
@@ -180,9 +168,14 @@ pub async fn factcheck_handler(
         reply_entities = message_entities_for_text(reply);
     }
 
-    let mut media_options = MediaCollectionOptions::for_commands();
-    media_options.include_reply = true;
-    let collected_media = collect_message_media(&bot, &state, &message, media_options, &rich).await;
+    let collected_media = collect_message_media(
+        &bot,
+        &state,
+        &message,
+        MediaCollectionOptions::for_qa(),
+        &rich,
+    )
+    .await;
     let status_note = skipped_attachment_note(collected_media.rich_attachments_skipped);
 
     let budget = EnrichmentBudget::for_factcheck();

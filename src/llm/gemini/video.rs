@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose, Engine as _};
+use futures_util::stream::{self, StreamExt};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
@@ -141,18 +142,21 @@ async fn generate_video_at(
     let videos = count_kind(request.media, MediaKind::Video);
     check_video_input_counts(images, videos)?;
 
-    let mut media_parts = Vec::with_capacity(request.media.len());
-    for (index, file) in request.media.iter().enumerate() {
-        media_parts.push(match file.kind {
-            MediaKind::Image => image_part(file)?,
-            MediaKind::Video => video_part_at(base, api_key, index, file).await?,
-            MediaKind::Audio | MediaKind::Document => {
-                return Err(VideoGenerationError(
+    let mut part_stream = stream::iter(request.media.iter().cloned().enumerate())
+        .map(|(index, file)| async move {
+            match file.kind {
+                MediaKind::Image => Ok(image_part(&file)?),
+                MediaKind::Video => video_part_at(base, api_key, index, &file).await,
+                MediaKind::Audio | MediaKind::Document => Err(VideoGenerationError(
                     "only images and videos can be used as inputs".to_string(),
                 )
-                .into())
+                .into()),
             }
-        });
+        })
+        .buffered(VIDEO_MAX_INPUT_VIDEOS.max(1));
+    let mut media_parts = Vec::with_capacity(request.media.len());
+    while let Some(part) = part_stream.next().await {
+        media_parts.push(part?);
     }
 
     let payload = build_interaction_payload(model, prompt, media_parts, request.task);
@@ -248,15 +252,20 @@ async fn create_interaction_at(
         Some(metadata),
     )
     .with_redaction(redact_gemini_api_key);
+    let serialized_payload = bytes::Bytes::from(serde_json::to_vec(payload)?);
     call_with_retry(
         &call,
         &GEMINI_RETRY_POLICY,
-        |_| async move {
-            Ok(get_http_client()
-                .post(url)
-                .header("x-goog-api-key", api_key)
-                .timeout(VIDEO_GENERATION_TIMEOUT)
-                .json(payload))
+        |_| {
+            let body_bytes = serialized_payload.clone();
+            async move {
+                Ok(get_http_client()
+                    .post(url)
+                    .header("x-goog-api-key", api_key)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .timeout(VIDEO_GENERATION_TIMEOUT)
+                    .body(body_bytes))
+            }
         },
         |_| {},
         |response| read_json::<Value>(response, "gemini"),

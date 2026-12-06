@@ -4,10 +4,12 @@
 //! summaries with the configured default model using the original TLDR
 //! output requirements.
 
+use std::sync::Arc;
+
 use anyhow::{anyhow, Result};
 use tracing::{info, warn};
 
-use crate::agents::common::{ModelAnswer, PipelineOutcome};
+use crate::agents::common::{fence, map_bounded, ModelAnswer, PipelineOutcome, ProgressHook};
 use crate::agents::step::{call_step_text, resolve_step_model, StepModel, WallClock};
 use crate::config::CONFIG;
 use crate::db::models::MessageRow;
@@ -17,12 +19,13 @@ use crate::llm::text_model::call_resolved_text_model;
 use crate::llm::LlmAuditContext;
 use crate::prompts::{TLDR_CHUNK_PROMPT, TLDR_MERGE_PROMPT};
 use crate::utils::progress::ProgressReporter;
-use crate::utils::text::{neutralize_closing_tag, truncate_for_log};
+use crate::utils::text::truncate_for_log;
 
 const CHUNK_SUMMARY_MAX_CHARS: usize = 4_000;
 const DEGRADED_TAIL_MESSAGES: usize = 30;
 const DEGRADED_EXCERPT_MAX_CHARS: usize = 2_500;
 const CHUNK_RETRY_DELAY_MS: u64 = 1_500;
+const MAX_TLDR_MAP_CONCURRENCY: usize = 3;
 
 /// The pipeline either produces a final summary, or signals that the caller
 /// should run the single-call path over the full history.
@@ -51,35 +54,61 @@ pub async fn summarize_messages_map_reduce(
         }
     };
 
-    // Map: sequential chunk compression — only one rendered chunk in memory.
-    let chunks: Vec<&[MessageRow]> = messages.chunks(CONFIG.agents.tldr_chunk_size).collect();
-    let total = chunks.len();
+    // Map: bounded-parallel chunk compression preserving chunk order.
+    let chunk_size = CONFIG.agents.tldr_chunk_size.max(1);
+    let shared_messages: Arc<[MessageRow]> = Arc::from(messages);
+    let chunk_ranges: Vec<std::ops::Range<usize>> = (0..shared_messages.len())
+        .step_by(chunk_size)
+        .map(|start| start..(start + chunk_size).min(shared_messages.len()))
+        .collect();
+    let total = chunk_ranges.len();
+    let step_model_owned = step_model.clone();
+    let audit_owned = audit_context.cloned();
+    let map_messages = Arc::clone(&shared_messages);
+
+    let results = map_bounded(
+        chunk_ranges.clone(),
+        MAX_TLDR_MAP_CONCURRENCY,
+        wall_clock,
+        Some(ProgressHook {
+            reporter: progress,
+            label: "Summarizing parts",
+        }),
+        move |_index, range| {
+            let step_model = step_model_owned.clone();
+            let audit_context = audit_owned.clone();
+            let shared_messages = Arc::clone(&map_messages);
+            async move {
+                summarize_chunk(&step_model, &shared_messages[range], audit_context.as_ref()).await
+            }
+        },
+    )
+    .await;
+
     let mut chunk_summaries: Vec<ChunkSummary> = Vec::with_capacity(total);
-    for (index, chunk) in chunks.into_iter().enumerate() {
-        progress
-            .update(&format!("Summarizing part {}/{total}...", index + 1))
-            .await;
-
-        if wall_clock.exceeded() {
-            warn!(
-                "map-reduce /tldr wall-clock budget exhausted at chunk {}/{total}; degrading remaining chunks",
-                index + 1
-            );
-            chunk_summaries.push(degraded_chunk_summary(chunk, "时间预算耗尽"));
-            continue;
-        }
-
-        match summarize_chunk(&step_model, chunk, audit_context).await {
+    let budget_exceeded = wall_clock.exceeded();
+    for (index, (range, result)) in chunk_ranges.into_iter().zip(results).enumerate() {
+        let chunk = &shared_messages[range];
+        match result {
             Ok(summary) => chunk_summaries.push(ChunkSummary {
                 text: summary,
                 degraded: false,
             }),
             Err(err) => {
-                warn!(
-                    "map-reduce /tldr chunk {}/{total} failed; degrading to raw excerpt: {err}",
-                    index + 1
-                );
-                chunk_summaries.push(degraded_chunk_summary(chunk, "自动摘要失败"));
+                let reason = if budget_exceeded {
+                    warn!(
+                        "map-reduce /tldr wall-clock budget exhausted at chunk {}/{total}; degrading chunk",
+                        index + 1
+                    );
+                    "时间预算耗尽"
+                } else {
+                    warn!(
+                        "map-reduce /tldr chunk {}/{total} failed; degrading to raw excerpt: {err}",
+                        index + 1
+                    );
+                    "自动摘要失败"
+                };
+                chunk_summaries.push(degraded_chunk_summary(chunk, reason));
             }
         }
     }
@@ -178,18 +207,11 @@ fn build_merge_input(summaries: &[ChunkSummary]) -> String {
     let sections = summaries
         .iter()
         .enumerate()
-        .map(|(index, summary)| {
-            format!(
-                "第{}段（共{}段）：\n{}",
-                index + 1,
-                total,
-                neutralize_closing_tag(&summary.text, "chunk_summaries")
-            )
-        })
+        .map(|(index, summary)| format!("第{}段（共{}段）：\n{}", index + 1, total, summary.text))
         .collect::<Vec<_>>()
         .join("\n\n");
 
-    format!("<chunk_summaries>\n{sections}\n</chunk_summaries>")
+    fence("chunk_summaries", &sections)
 }
 
 #[cfg(test)]
@@ -199,13 +221,11 @@ mod tests {
 
     fn message(id: i64, text: &str) -> MessageRow {
         MessageRow {
-            id,
             message_id: id,
             chat_id: -100123,
             user_id: Some(1),
             username: Some("alice".to_string()),
             text: Some(text.to_string()),
-            language: None,
             date: Utc::now(),
             reply_to_message_id: None,
             asks_ai: false,

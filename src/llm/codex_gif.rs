@@ -4,7 +4,7 @@ use crate::llm::{
     codex_image::{self, ImageInput, CODEX_IMAGE_MAX_INPUT_IMAGES},
     gemini::ImageGenerationError,
     gif_spritesheet,
-    media::{detect_mime_type, download_media_limited},
+    media::{detect_mime_type, download_media_ordered},
 };
 use serde_json::json;
 use std::io::Cursor;
@@ -49,32 +49,43 @@ pub async fn generate(
             "Too many reference images (maximum 5)".into(),
         ));
     }
-    let mut images = Vec::new();
-    for url in urls {
-        let bytes = download_media_limited(url, MAX_REFERENCE_BYTES)
-            .await
+    let downloaded = download_media_ordered(urls, MAX_REFERENCE_BYTES, 4).await;
+    let mut raw_images = Vec::with_capacity(downloaded.len());
+    for bytes in downloaded {
+        let bytes = bytes
             .ok_or_else(|| ImageGenerationError("Failed to download a reference image".into()))?;
-        let mime_type = detect_mime_type(&bytes)
-            .filter(|s| matches!(s.as_str(), "image/png" | "image/jpeg" | "image/webp"))
-            .ok_or_else(|| {
-                ImageGenerationError("Reference must be a static PNG, JPEG, or WebP image".into())
-            })?;
-        let animated = match mime_type.as_str() {
-            "image/png" => image::codecs::png::PngDecoder::new(Cursor::new(&bytes))
-                .and_then(|decoder| decoder.is_apng())
-                .map_err(|_| ImageGenerationError("Invalid reference image".into()))?,
-            "image/webp" => image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
-                .map_err(|_| ImageGenerationError("Invalid reference image".into()))?
-                .has_animation(),
-            _ => false,
-        };
-        if animated {
-            return Err(ImageGenerationError(
-                "Reference images must be static".into(),
-            ));
-        }
-        images.push(ImageInput { bytes, mime_type });
+        raw_images.push(bytes);
     }
+    let images = tokio::task::spawn_blocking(move || {
+        let mut images = Vec::with_capacity(raw_images.len());
+        for bytes in raw_images {
+            let mime_type = detect_mime_type(&bytes)
+                .filter(|s| matches!(s.as_str(), "image/png" | "image/jpeg" | "image/webp"))
+                .ok_or_else(|| {
+                    ImageGenerationError(
+                        "Reference must be a static PNG, JPEG, or WebP image".into(),
+                    )
+                })?;
+            let animated = match mime_type.as_str() {
+                "image/png" => image::codecs::png::PngDecoder::new(Cursor::new(&bytes))
+                    .and_then(|decoder| decoder.is_apng())
+                    .map_err(|_| ImageGenerationError("Invalid reference image".into()))?,
+                "image/webp" => image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
+                    .map_err(|_| ImageGenerationError("Invalid reference image".into()))?
+                    .has_animation(),
+                _ => false,
+            };
+            if animated {
+                return Err(ImageGenerationError(
+                    "Reference images must be static".into(),
+                ));
+            }
+            images.push(ImageInput { bytes, mime_type });
+        }
+        Ok(images)
+    })
+    .await
+    .map_err(|_| ImageGenerationError("Reference image validation failed".into()))??;
     let model = model();
     let count = CONFIG.codex.gif_frame_count;
     let duration = CONFIG.codex.gif_frame_duration_ms;

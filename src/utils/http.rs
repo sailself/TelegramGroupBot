@@ -7,23 +7,27 @@ use std::time::Duration;
 // that go idle while a model reasons are kept warm and dead peers are detected,
 // reducing intermediary idle-connection drops that surface as body-decode errors.
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
-static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+fn base_client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .timeout(Duration::from_secs(30))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .tcp_keepalive(TCP_KEEPALIVE)
+}
+
+static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    base_client_builder()
         .build()
         .expect("Failed to build HTTP client")
 });
 
 static HTTP_CLIENT_NO_COMPRESSION: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
-        .timeout(Duration::from_secs(30))
-        .tcp_keepalive(TCP_KEEPALIVE)
+    base_client_builder()
         .no_gzip()
         .no_brotli()
-        .no_deflate()
-        .no_zstd()
         .build()
         .expect("Failed to build HTTP client without compression")
 });
@@ -33,9 +37,7 @@ pub struct NoRedirectClient(Client);
 impl NoRedirectClient {
     fn build() -> Self {
         Self(
-            Client::builder()
-                .timeout(Duration::from_secs(30))
-                .tcp_keepalive(TCP_KEEPALIVE)
+            base_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("Failed to build no-redirect HTTP client"),
@@ -108,8 +110,7 @@ fn parse_https_allowlisted_inner(
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| anyhow::anyhow!("{name} must contain a host"))?
-        .to_string();
+        .ok_or_else(|| anyhow::anyhow!("{name} must contain a host"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(anyhow::anyhow!("{name} must not contain credentials"));
     }
@@ -124,7 +125,7 @@ fn parse_https_allowlisted_inner(
     if let Some(hosts) = allowed_hosts {
         if !hosts
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+            .any(|allowed| allowed.eq_ignore_ascii_case(host))
         {
             return Err(anyhow::anyhow!("{name} host is not allowlisted"));
         }
@@ -167,7 +168,11 @@ pub async fn read_body_capped(
         }
     }
 
-    let mut body = bytes::BytesMut::new();
+    let initial_cap = response
+        .content_length()
+        .map(|declared| (declared as usize).min(max).min(1024 * 1024))
+        .unwrap_or(0);
+    let mut body = bytes::BytesMut::with_capacity(initial_cap);
     while let Some(chunk) = response
         .chunk()
         .await

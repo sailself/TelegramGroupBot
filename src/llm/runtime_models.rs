@@ -2,18 +2,18 @@ use std::collections::HashMap;
 
 use tracing::warn;
 
-use crate::config::{Config, ThirdPartyModelConfig, ThirdPartyProvider, CONFIG};
+use crate::config::{Config, ThirdPartyProvider, CONFIG};
 use crate::llm::codex_selected_model::{
     self, dynamic_codex_model_config, load_selected_codex_model_record,
     selected_model_matches_account, RuntimeModelsState,
 };
 
 pub use crate::llm::codex_selected_model::{
-    codex_model_record_for_request, codex_selected_model_label, current_codex_account_id,
-    ensure_explicit_codex_model, ensure_selected_codex_model_metadata_current,
-    refresh_selected_codex_model_for_etag, refresh_selected_codex_model_metadata,
-    save_codex_model_selection, save_selected_codex_reasoning_level, selected_codex_model_record,
-    CodexSelectedModelRecord, ResolvedExplicitCodexModel, CODEX_SELECTED_MODEL_METADATA_VERSION,
+    codex_selected_model_label, current_codex_account_id, ensure_explicit_codex_model,
+    ensure_selected_codex_model_metadata_current, refresh_selected_codex_model_for_etag,
+    refresh_selected_codex_model_metadata, save_codex_model_selection,
+    save_selected_codex_reasoning_level, selected_codex_model_record, CodexSelectedModelRecord,
+    ResolvedExplicitCodexModel, CODEX_SELECTED_MODEL_METADATA_VERSION,
     OPENAI_CODEX_SELECTED_MODEL_ID,
 };
 
@@ -33,15 +33,9 @@ pub(super) fn build_runtime_models_state() -> RuntimeModelsState {
     if let Some(record) = codex_selected_model.as_ref() {
         models.push(dynamic_codex_model_config(record));
     }
-    let models_by_id = models
-        .iter()
-        .cloned()
-        .map(|model| (model.id.clone(), model))
-        .collect::<HashMap<_, _>>();
 
     RuntimeModelsState {
         models,
-        models_by_id,
         codex_selected_model,
         explicit_codex_configs_by_id: HashMap::new(),
         explicit_codex_records_by_id: HashMap::new(),
@@ -54,38 +48,6 @@ pub fn reload_runtime_models() {
 
 pub fn runtime_model_count() -> usize {
     codex_selected_model::with_state(|state| state.models.len())
-}
-
-pub fn runtime_model_config(model_id: &str) -> Option<ThirdPartyModelConfig> {
-    if model_id.trim().eq_ignore_ascii_case("openai-codex") {
-        return codex_selected_model::with_state(|state| {
-            state
-                .models_by_id
-                .get(OPENAI_CODEX_SELECTED_MODEL_ID)
-                .cloned()
-        });
-    }
-
-    codex_selected_model::with_state(|state| {
-        if let Some(model) = state.models_by_id.get(model_id).cloned() {
-            return Some(model);
-        }
-
-        if let Some((provider, slug)) = crate::config::parse_third_party_model_id(model_id) {
-            if provider == ThirdPartyProvider::OpenAICodex {
-                if let Some(record) = state.codex_selected_model.as_ref() {
-                    if record.slug == slug {
-                        return state
-                            .models_by_id
-                            .get(OPENAI_CODEX_SELECTED_MODEL_ID)
-                            .cloned();
-                    }
-                }
-            }
-        }
-
-        None
-    })
 }
 
 fn is_runtime_provider_ready_with(config: &Config, provider: ThirdPartyProvider) -> bool {

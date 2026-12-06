@@ -102,13 +102,23 @@ fn media_is_usable(media: &XMedia) -> bool {
     }
 }
 
+fn is_safe_allowlisted_media_url(url: &Url, required_host: &str) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.port().is_none()
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case(required_host))
+}
+
 pub(crate) fn is_usable_pbs_image_url(url: &Url) -> bool {
-    parse_allowed_media_url(url.as_str()).is_ok() && url.host_str() == Some("pbs.twimg.com")
+    is_safe_allowlisted_media_url(url, "pbs.twimg.com")
 }
 
 pub(crate) fn is_usable_direct_video_url(url: &Url) -> bool {
-    parse_allowed_media_url(url.as_str()).is_ok()
-        && url.host_str() == Some("video.twimg.com")
+    is_safe_allowlisted_media_url(url, "video.twimg.com")
         && url.path().to_ascii_lowercase().ends_with(".mp4")
 }
 

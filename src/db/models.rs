@@ -1,18 +1,16 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::FromRow;
 
 use crate::db::search::SearchMatchStage;
 
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+#[derive(Debug, Clone, FromRow)]
 pub struct MessageRow {
-    pub id: i64,
     pub message_id: i64,
     pub chat_id: i64,
     pub user_id: Option<i64>,
     pub username: Option<String>,
     pub text: Option<String>,
-    pub language: Option<String>,
     pub date: DateTime<Utc>,
     pub reply_to_message_id: Option<i64>,
     pub asks_ai: bool,
@@ -54,16 +52,14 @@ pub struct MessageInsert {
     pub is_synthetic_record: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ChatSearchHit {
     pub message_id: i64,
     pub chat_id: i64,
     pub user_id: Option<i64>,
     pub username: Option<String>,
     pub text: String,
-    pub language: Option<String>,
     pub date: DateTime<Utc>,
-    pub reply_to_message_id: Option<i64>,
     pub snippet: String,
     pub link: Option<String>,
     pub score: f64,

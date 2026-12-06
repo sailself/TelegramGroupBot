@@ -1,7 +1,7 @@
 //! The background write queue that batches message inserts onto the pool.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use crate::config::CONFIG;
 use crate::db::database::Database;
 use crate::db::models::MessageInsert;
 use crate::db::search::{
-    normalize_message_document, SearchProvenance, CURRENT_SEARCH_SCHEMA_VERSION,
+    normalize_message_document, SearchDocument, SearchProvenance, CURRENT_SEARCH_SCHEMA_VERSION,
 };
 use anyhow::{anyhow, Result};
 use serde::Serialize;
@@ -47,11 +47,6 @@ impl Database {
             .await
             .map_err(|_| anyhow!("writer dropped acknowledgement"))?
             .map_err(anyhow::Error::msg)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn flush_for_test(&self) -> Result<()> {
-        self.flush_pending_writes().await
     }
 
     /// Flush everything queued for the background writer and close the pool.
@@ -162,8 +157,20 @@ async fn run_writer(
             }
         }
 
-        let result =
-            write_message_batch_with_recovery(&pool, &buffer, &settings.dead_letter_path).await;
+        let batch = std::mem::replace(&mut buffer, Vec::with_capacity(batch_size));
+        #[cfg(test)]
+        let batch_len = batch.len();
+        let result = if batch.is_empty() {
+            Ok(())
+        } else {
+            match tokio::task::spawn_blocking(move || normalize_batch(batch)).await {
+                Ok(prepared) => {
+                    write_prepared_batch_with_recovery(&pool, &prepared, &settings.dead_letter_path)
+                        .await
+                }
+                Err(err) => Err(anyhow!("db_writer normalization task panicked: {err}")),
+            }
+        };
         if let Err(err) = &result {
             error!("Error in db_writer batch after recovery attempts: {err}");
         }
@@ -172,25 +179,63 @@ async fn run_writer(
         }
         #[cfg(test)]
         if let Some(observer) = &settings.batch_written {
-            let _ = observer.send(buffer.len());
+            let _ = observer.send(batch_len);
         }
-        buffer.clear();
     }
 
-    let _ = pool.close().await;
+    let _ = sqlx::query("PRAGMA optimize").execute(&pool).await;
+    pool.close().await;
     info!("Database writer task stopped");
 }
 
+fn normalize_insert(message: &MessageInsert) -> SearchDocument {
+    let explicit = SearchProvenance {
+        asks_ai: message.asks_ai,
+        ai_command: message.ai_command.clone(),
+        is_command: message.is_command,
+        is_synthetic_record: message.is_synthetic_record,
+    };
+    normalize_message_document(
+        message.chat_id,
+        message.text.as_deref(),
+        message.search_source_text.as_deref(),
+        &explicit,
+    )
+}
+
+fn normalize_batch(batch: Vec<MessageInsert>) -> Vec<(MessageInsert, SearchDocument)> {
+    batch
+        .into_iter()
+        .map(|message| {
+            let doc = normalize_insert(&message);
+            (message, doc)
+        })
+        .collect()
+}
+
+#[cfg(test)]
 async fn write_message_batch_with_recovery(
     pool: &SqlitePool,
     batch: &[MessageInsert],
+    dead_letter_path: &Path,
+) -> Result<()> {
+    let prepared: Vec<(MessageInsert, SearchDocument)> = batch
+        .iter()
+        .map(|message| (message.clone(), normalize_insert(message)))
+        .collect();
+    write_prepared_batch_with_recovery(pool, &prepared, dead_letter_path).await
+}
+
+async fn write_prepared_batch_with_recovery(
+    pool: &SqlitePool,
+    batch: &[(MessageInsert, SearchDocument)],
     dead_letter_path: &Path,
 ) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
     }
 
-    match write_message_batch(pool, batch).await {
+    match write_prepared_batch(pool, batch).await {
         Ok(()) => Ok(()),
         Err(first_err) => {
             warn!(
@@ -199,7 +244,7 @@ async fn write_message_batch_with_recovery(
             );
             tokio::time::sleep(Duration::from_millis(DB_WRITE_RETRY_DELAY_MS)).await;
 
-            match write_message_batch(pool, batch).await {
+            match write_prepared_batch(pool, batch).await {
                 Ok(()) => {
                     warn!(
                         "db_writer batch recovered after retry for {} message(s)",
@@ -213,11 +258,11 @@ async fn write_message_batch_with_recovery(
                         batch.len()
                     );
                     let mut failed = Vec::new();
-                    for message in batch {
+                    for item in batch {
                         if let Err(err) =
-                            write_message_batch(pool, std::slice::from_ref(message)).await
+                            write_prepared_batch(pool, std::slice::from_ref(item)).await
                         {
-                            failed.push((message.clone(), err.to_string()));
+                            failed.push((item.0.clone(), err.to_string()));
                         }
                     }
 
@@ -229,10 +274,16 @@ async fn write_message_batch_with_recovery(
                         return Ok(());
                     }
 
-                    write_dead_letter_messages(dead_letter_path, &failed)?;
+                    let failed_count = failed.len();
+                    let dl_path = dead_letter_path.to_path_buf();
+                    tokio::task::spawn_blocking(move || {
+                        write_dead_letter_messages(&dl_path, &failed)
+                    })
+                    .await
+                    .map_err(|err| anyhow!("dead-letter task panicked: {err}"))??;
                     Err(anyhow!(
                         "Failed to write {} of {} message(s); dead-lettered to {}",
-                        failed.len(),
+                        failed_count,
                         batch.len(),
                         dead_letter_path.display()
                     ))
@@ -257,10 +308,11 @@ fn write_dead_letter_messages(
         std::fs::create_dir_all(parent)?;
     }
 
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(dead_letter_path)?;
+    let mut writer = BufWriter::new(file);
     let failed_at = chrono::Utc::now();
     for (message, error) in failed {
         let entry = DeadLetterMessage {
@@ -268,31 +320,32 @@ fn write_dead_letter_messages(
             error,
             message,
         };
-        serde_json::to_writer(&mut file, &entry)?;
-        file.write_all(b"\n")?;
+        serde_json::to_writer(&mut writer, &entry)?;
+        writer.write_all(b"\n")?;
     }
+    writer.flush()?;
     Ok(())
 }
 
+#[cfg(test)]
 async fn write_message_batch(pool: &SqlitePool, batch: &[MessageInsert]) -> Result<()> {
+    let prepared: Vec<(MessageInsert, SearchDocument)> = batch
+        .iter()
+        .map(|message| (message.clone(), normalize_insert(message)))
+        .collect();
+    write_prepared_batch(pool, &prepared).await
+}
+
+async fn write_prepared_batch(
+    pool: &SqlitePool,
+    batch: &[(MessageInsert, SearchDocument)],
+) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
     }
 
     let mut tx = pool.begin().await?;
-    for message in batch {
-        let explicit = SearchProvenance {
-            asks_ai: message.asks_ai,
-            ai_command: message.ai_command.clone(),
-            is_command: message.is_command,
-            is_synthetic_record: message.is_synthetic_record,
-        };
-        let document = normalize_message_document(
-            message.chat_id,
-            message.text.as_deref(),
-            message.search_source_text.as_deref(),
-            &explicit,
-        );
+    for (message, document) in batch {
         sqlx::query(
             "INSERT INTO messages (\
                  message_id, \
@@ -329,17 +382,17 @@ async fn write_message_batch(pool: &SqlitePool, batch: &[MessageInsert]) -> Resu
         .bind(message.message_id)
         .bind(message.chat_id)
         .bind(message.user_id)
-        .bind(message.username.clone())
-        .bind(message.text.clone())
-        .bind(document.search_text)
-        .bind(document.search_tags)
+        .bind(message.username.as_deref())
+        .bind(message.text.as_deref())
+        .bind(document.search_text.as_deref())
+        .bind(document.search_tags.as_deref())
         .bind(CURRENT_SEARCH_SCHEMA_VERSION)
-        .bind(message.language.clone())
+        .bind(message.language.as_deref())
         .bind(message.date)
         .bind(message.reply_to_message_id)
         .bind(document.provenance.is_command)
         .bind(document.provenance.asks_ai)
-        .bind(document.provenance.ai_command)
+        .bind(document.provenance.ai_command.as_deref())
         .bind(document.provenance.is_synthetic_record)
         .execute(&mut *tx)
         .await?;

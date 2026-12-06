@@ -94,16 +94,18 @@ async fn ensure_messages_schema(conn: &mut SqliteConnection) -> Result<()> {
     .execute(&mut *conn)
     .await?;
 
-    ensure_messages_column(&mut *conn, "search_text", "TEXT").await?;
-    ensure_messages_column(&mut *conn, "search_tags", "TEXT").await?;
-    ensure_messages_column(&mut *conn, "search_version", "INTEGER NOT NULL DEFAULT 0").await?;
-    ensure_messages_column(&mut *conn, "is_command", "INTEGER NOT NULL DEFAULT 0").await?;
-    ensure_messages_column(&mut *conn, "asks_ai", "INTEGER NOT NULL DEFAULT 0").await?;
-    ensure_messages_column(&mut *conn, "ai_command", "TEXT").await?;
-    ensure_messages_column(
+    ensure_table_columns(
         &mut *conn,
-        "is_synthetic_record",
-        "INTEGER NOT NULL DEFAULT 0",
+        "messages",
+        &[
+            ("search_text", "TEXT"),
+            ("search_tags", "TEXT"),
+            ("search_version", "INTEGER NOT NULL DEFAULT 0"),
+            ("is_command", "INTEGER NOT NULL DEFAULT 0"),
+            ("asks_ai", "INTEGER NOT NULL DEFAULT 0"),
+            ("ai_command", "TEXT"),
+            ("is_synthetic_record", "INTEGER NOT NULL DEFAULT 0"),
+        ],
     )
     .await?;
 
@@ -182,25 +184,22 @@ async fn ensure_llm_audit_schema(conn: &mut SqliteConnection) -> Result<()> {
             cached_input_tokens INTEGER,\
             cache_write_tokens INTEGER,\
             raw_usage_json TEXT,\
+            status TEXT NOT NULL DEFAULT 'success',\
+            error_summary TEXT,\
             FOREIGN KEY(invocation_id) REFERENCES llm_invocations(id) ON DELETE CASCADE\
         );",
     )
     .execute(&mut *conn)
     .await?;
-    ensure_llm_requests_column(&mut *conn, "cache_write_tokens", "INTEGER").await?;
-    ensure_llm_requests_column(&mut *conn, "status", "TEXT NOT NULL DEFAULT 'success'").await?;
-    ensure_llm_requests_column(&mut *conn, "error_summary", "TEXT").await?;
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_llm_invocations_chat_message \
-         ON llm_invocations(chat_id, message_id);",
+    ensure_table_columns(
+        &mut *conn,
+        "llm_requests",
+        &[
+            ("cache_write_tokens", "INTEGER"),
+            ("status", "TEXT NOT NULL DEFAULT 'success'"),
+            ("error_summary", "TEXT"),
+        ],
     )
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_llm_requests_invocation_completed \
-         ON llm_requests(invocation_id, completed_at);",
-    )
-    .execute(&mut *conn)
     .await?;
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_llm_invocations_chat_user \
@@ -224,43 +223,45 @@ async fn ensure_llm_audit_schema(conn: &mut SqliteConnection) -> Result<()> {
     Ok(())
 }
 
-async fn ensure_llm_requests_column(
+async fn ensure_table_columns(
     conn: &mut SqliteConnection,
-    column_name: &str,
-    column_sql: &str,
+    table_name: &str,
+    columns_to_ensure: &[(&str, &str)],
 ) -> Result<()> {
-    let columns = sqlx::query_as::<_, TableInfoRow>("PRAGMA table_info(llm_requests)")
+    let pragma = format!("PRAGMA table_info({table_name})");
+    let existing = sqlx::query_as::<_, TableInfoRow>(&pragma)
         .fetch_all(&mut *conn)
         .await?;
-    if columns.iter().any(|column| column.name == column_name) {
-        return Ok(());
+    for &(column_name, column_sql) in columns_to_ensure {
+        if existing.iter().any(|column| column.name == column_name) {
+            continue;
+        }
+        sqlx::query(&format!(
+            "ALTER TABLE {table_name} ADD COLUMN {column_name} {column_sql}"
+        ))
+        .execute(&mut *conn)
+        .await?;
     }
-
-    sqlx::query(&format!(
-        "ALTER TABLE llm_requests ADD COLUMN {column_name} {column_sql}"
-    ))
-    .execute(&mut *conn)
-    .await?;
     Ok(())
 }
 
-async fn ensure_messages_column(
-    conn: &mut SqliteConnection,
-    column_name: &str,
-    column_sql: &str,
-) -> Result<()> {
-    let columns = sqlx::query_as::<_, TableInfoRow>("PRAGMA table_info(messages)")
-        .fetch_all(&mut *conn)
-        .await?;
-    if columns.iter().any(|column| column.name == column_name) {
-        return Ok(());
+/// Idempotent runtime indexes added outside schema migrations so existing v2
+/// databases benefit immediately without bumping `PRAGMA user_version`.
+pub(super) async fn ensure_runtime_indexes(pool: &SqlitePool) -> Result<()> {
+    let pending_idx = format!(
+        "CREATE INDEX IF NOT EXISTS idx_messages_pending_search \
+         ON messages(id) WHERE search_version != {}",
+        crate::db::search::CURRENT_SEARCH_SCHEMA_VERSION
+    );
+    for statement in [
+        pending_idx.as_str(),
+        "CREATE INDEX IF NOT EXISTS idx_messages_chat_date_msg \
+         ON messages(chat_id, date DESC, message_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_llm_requests_invocation_tokens \
+         ON llm_requests(invocation_id, total_tokens, input_tokens, output_tokens)",
+    ] {
+        sqlx::query(statement).execute(pool).await?;
     }
-
-    sqlx::query(&format!(
-        "ALTER TABLE messages ADD COLUMN {column_name} {column_sql}"
-    ))
-    .execute(&mut *conn)
-    .await?;
     Ok(())
 }
 
@@ -343,13 +344,6 @@ pub(super) async fn reset_search_versions(pool: &SqlitePool) -> Result<()> {
 }
 
 pub(super) const SEARCH_INDEX_META_KEY: &str = "search_index_schema_version";
-
-pub(super) async fn count_messages(pool: &SqlitePool) -> Result<i64> {
-    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages")
-        .fetch_one(pool)
-        .await
-        .map_err(Into::into)
-}
 
 #[cfg(test)]
 mod tests {

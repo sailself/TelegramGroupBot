@@ -1,9 +1,10 @@
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
+use std::fmt::Write as _;
 
-use crate::utils::text::{truncate_to_chars, truncate_with_ellipsis};
+use crate::utils::text::truncate_with_ellipsis;
 use jieba_rs::Jieba;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use url::Url;
 
@@ -18,9 +19,6 @@ static URL_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'()\[\]]+"#).expect("valid url regex"));
 static HTML_TAG_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<[^>]+>").expect("valid html regex"));
-static ZERO_WIDTH_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}]").expect("valid zero width regex")
-});
 static MODEL_LINE_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)(?:^|\s)Model:\s*[^\n]+$").expect("valid model regex"));
 static TELEGRAPH_WRAPPER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -41,20 +39,10 @@ static QUESTION_LABEL_REGEX: LazyLock<Regex> =
 static COMMAND_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)^\s*/([a-z0-9_]+)(?:@\w+)?(?:\s|$)"#).expect("valid command regex")
 });
-static WHITESPACE_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s+").expect("valid whitespace regex"));
-static MARKDOWN_FORMATTING_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"[*_`~]+"#).expect("valid markdown regex"));
-static NON_TOKEN_EDGE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^[^[:alnum:]_#@]+|[^[:alnum:]_#@]+$"#).expect("valid edge regex")
-});
-static HAN_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\p{Han}").expect("valid Han regex"));
 static QUERY_TOKEN_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[\p{L}\p{N}_#@.]+"#).expect("valid query token regex"));
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SearchMatchStage {
     Phrase,
     And,
@@ -71,7 +59,7 @@ impl SearchMatchStage {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct SearchProvenance {
     pub asks_ai: bool,
     pub ai_command: Option<String>,
@@ -92,7 +80,12 @@ pub struct SearchQuery {
     pub phrase_eligible: bool,
     pub semantic_tokens: Vec<String>,
     pub tag_tokens: Vec<String>,
-    pub snippet_terms: Vec<String>,
+}
+
+fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 pub fn derive_search_provenance(text: &str) -> SearchProvenance {
@@ -105,10 +98,9 @@ pub fn derive_search_provenance(text: &str) -> SearchProvenance {
         .as_deref()
         .filter(|value| matches!(*value, "q" | "qc" | "qq" | "factcheck"))
         .map(str::to_string);
-    let synthetic_lower = trimmed.to_lowercase();
-    let synthetic_command = if synthetic_lower.starts_with("ask about chat ") {
+    let synthetic_command = if starts_with_ascii_ci(trimmed, "ask about chat ") {
         Some("qc".to_string())
-    } else if synthetic_lower.starts_with("ask ") {
+    } else if starts_with_ascii_ci(trimmed, "ask ") {
         Some("q".to_string())
     } else {
         None
@@ -118,7 +110,7 @@ pub fn derive_search_provenance(text: &str) -> SearchProvenance {
         asks_ai: ai_command.is_some() || synthetic_command.is_some(),
         ai_command: ai_command.or(synthetic_command),
         is_command: trimmed.starts_with('/'),
-        is_synthetic_record: synthetic_lower.starts_with("ask "),
+        is_synthetic_record: starts_with_ascii_ci(trimmed, "ask "),
     }
 }
 
@@ -131,12 +123,13 @@ pub fn normalize_message_document(
     let derived = raw_text.map(derive_search_provenance).unwrap_or_default();
     let provenance = merge_provenance(explicit, &derived);
     let semantic_source = search_source_text.unwrap_or_else(|| raw_text.unwrap_or_default());
-    let normalized_semantic =
-        normalize_semantic_text(semantic_source, provenance.is_synthetic_record);
 
     let mut tag_tokens = BTreeSet::new();
-    let tag_source = search_source_text.unwrap_or_else(|| raw_text.unwrap_or_default());
-    let _ = strip_urls_and_collect_tags(tag_source, &mut tag_tokens);
+    let normalized_semantic = normalize_semantic_text(
+        semantic_source,
+        provenance.is_synthetic_record,
+        Some(&mut tag_tokens),
+    );
     add_provenance_tags(&mut tag_tokens, &provenance);
     tag_tokens.insert(chat_search_token(chat_id));
 
@@ -169,23 +162,21 @@ pub fn scope_match_expression(chat_id: i64, expression: &str) -> String {
 
 pub fn normalize_search_query(query: &str) -> SearchQuery {
     let query_lower = query.to_lowercase();
-    let normalized_semantic = normalize_semantic_text(query, false);
-    let semantic_tokens = tokenize_search_text(&normalized_semantic);
     let mut tag_tokens = BTreeSet::new();
-    let _ = strip_urls_and_collect_tags(query, &mut tag_tokens);
+    let normalized_semantic = normalize_semantic_text(query, false, Some(&mut tag_tokens));
+    let semantic_tokens = tokenize_search_text(&normalized_semantic);
     expand_alias_tags(&query_lower, &semantic_tokens, &mut tag_tokens);
     expand_command_tags(&query_lower, &mut tag_tokens);
 
-    let phrase_text = (!normalized_semantic.is_empty()).then_some(normalized_semantic.clone());
     let han_chars = normalized_semantic.chars().filter(|ch| is_han(*ch)).count();
     let phrase_eligible = semantic_tokens.len() >= 2 || han_chars >= 4;
+    let phrase_text = (!normalized_semantic.is_empty()).then_some(normalized_semantic);
 
     SearchQuery {
         phrase_text,
         phrase_eligible,
-        semantic_tokens: semantic_tokens.clone(),
+        semantic_tokens,
         tag_tokens: tag_tokens.into_iter().collect(),
-        snippet_terms: semantic_tokens,
     }
 }
 
@@ -209,7 +200,8 @@ pub fn build_and_match_expression(query: &SearchQuery) -> Option<String> {
 }
 
 pub fn clean_text_for_display(text: &str, is_synthetic_record: bool) -> String {
-    clean_display_text(text, is_synthetic_record)
+    let cleaned = strip_noise_and_urls(text, is_synthetic_record, None, false);
+    truncate_with_ellipsis(&cleaned, MAX_SNIPPET_SOURCE_CHARS)
 }
 
 fn merge_provenance(explicit: &SearchProvenance, derived: &SearchProvenance) -> SearchProvenance {
@@ -233,78 +225,135 @@ fn merge_provenance(explicit: &SearchProvenance, derived: &SearchProvenance) -> 
     }
 }
 
-fn normalize_semantic_text(text: &str, is_synthetic_record: bool) -> String {
-    let mut normalized = ZERO_WIDTH_REGEX.replace_all(text, " ").to_string();
-    normalized = HTML_TAG_REGEX.replace_all(&normalized, " ").to_string();
-    normalized = MODEL_LINE_REGEX.replace_all(&normalized, " ").to_string();
-    normalized = TELEGRAPH_WRAPPER_REGEX
-        .replace_all(&normalized, " ")
-        .to_string();
-    normalized = VIEW_IT_HERE_REGEX.replace_all(&normalized, " ").to_string();
-    if is_synthetic_record {
-        normalized = ASK_PREFIX_REGEX.replace(&normalized, " ").to_string();
-    }
-    normalized = REPLY_CONTEXT_LABEL_REGEX
-        .replace_all(&normalized, " ")
-        .to_string();
-    normalized = QUESTION_LABEL_REGEX
-        .replace_all(&normalized, " ")
-        .to_string();
-    let mut url_tags = BTreeSet::new();
-    normalized = strip_urls_and_collect_tags(&normalized, &mut url_tags);
-    normalized = MARKDOWN_FORMATTING_REGEX
-        .replace_all(&normalized, " ")
-        .to_string();
-    normalized = normalized
-        .chars()
-        .map(|ch| match ch {
-            '[' | ']' | '(' | ')' | '{' | '}' | '"' | '\'' | '|' | '\\' | '>' => ' ',
-            _ => ch,
-        })
-        .collect::<String>();
-    normalized = WHITESPACE_REGEX
-        .replace_all(&normalized, " ")
-        .trim()
-        .to_string();
-    truncate_to_chars(&normalized.to_lowercase(), MAX_SEARCH_TEXT_CHARS).to_string()
+#[inline]
+fn is_zero_width_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+    )
 }
 
-fn clean_display_text(text: &str, is_synthetic_record: bool) -> String {
-    let mut cleaned = ZERO_WIDTH_REGEX.replace_all(text, " ").to_string();
-    cleaned = HTML_TAG_REGEX.replace_all(&cleaned, " ").to_string();
-    cleaned = MODEL_LINE_REGEX.replace_all(&cleaned, " ").to_string();
-    cleaned = TELEGRAPH_WRAPPER_REGEX
-        .replace_all(&cleaned, " ")
-        .to_string();
-    cleaned = VIEW_IT_HERE_REGEX.replace_all(&cleaned, " ").to_string();
-    if is_synthetic_record {
-        cleaned = ASK_PREFIX_REGEX.replace(&cleaned, " ").to_string();
+#[inline]
+fn replace_cow_space<'a>(cow: Cow<'a, str>, regex: &Regex) -> Cow<'a, str> {
+    match regex.replace_all(&cow, " ") {
+        Cow::Borrowed(_) => cow,
+        Cow::Owned(owned) => Cow::Owned(owned),
     }
-    cleaned = REPLY_CONTEXT_LABEL_REGEX
-        .replace_all(&cleaned, " ")
-        .to_string();
-    cleaned = QUESTION_LABEL_REGEX.replace_all(&cleaned, " ").to_string();
-    let mut url_tags = BTreeSet::new();
-    cleaned = strip_urls_and_collect_tags(&cleaned, &mut url_tags);
-    cleaned = MARKDOWN_FORMATTING_REGEX
-        .replace_all(&cleaned, " ")
-        .to_string();
-    cleaned = WHITESPACE_REGEX
-        .replace_all(&cleaned, " ")
-        .trim()
-        .to_string();
-    truncate_with_ellipsis(&cleaned, MAX_SNIPPET_SOURCE_CHARS)
 }
 
-fn strip_urls_and_collect_tags(text: &str, tags: &mut BTreeSet<String>) -> String {
-    URL_REGEX
-        .replace_all(text, |captures: &regex::Captures<'_>| {
-            if let Some(url_match) = captures.get(0) {
+fn strip_noise_and_urls<'a>(
+    text: &'a str,
+    is_synthetic_record: bool,
+    mut url_tags: Option<&mut BTreeSet<String>>,
+    semantic_mode: bool,
+) -> String {
+    let mut cow: Cow<'a, str> = if text.chars().any(is_zero_width_char) {
+        let mut s = String::with_capacity(text.len());
+        for ch in text.chars() {
+            if is_zero_width_char(ch) {
+                s.push(' ');
+            } else {
+                s.push(ch);
+            }
+        }
+        Cow::Owned(s)
+    } else {
+        Cow::Borrowed(text)
+    };
+
+    if cow.contains('<') {
+        cow = replace_cow_space(cow, &HTML_TAG_REGEX);
+    }
+    if cow.contains(':') {
+        cow = replace_cow_space(cow, &MODEL_LINE_REGEX);
+    }
+    if cow.contains('[') {
+        cow = replace_cow_space(cow, &TELEGRAPH_WRAPPER_REGEX);
+    }
+    if cow.len() >= 28 {
+        cow = replace_cow_space(cow, &VIEW_IT_HERE_REGEX);
+    }
+    if is_synthetic_record && cow.contains(':') {
+        if let Cow::Owned(owned) = ASK_PREFIX_REGEX.replace(&cow, " ") {
+            cow = Cow::Owned(owned);
+        }
+    }
+    if cow.contains(':') {
+        cow = replace_cow_space(cow, &REPLY_CONTEXT_LABEL_REGEX);
+        cow = replace_cow_space(cow, &QUESTION_LABEL_REGEX);
+    }
+    if cow.contains("://") {
+        let replaced = URL_REGEX.replace_all(&cow, |captures: &regex::Captures<'_>| {
+            if let (Some(tags), Some(url_match)) = (url_tags.as_deref_mut(), captures.get(0)) {
                 collect_url_tags(url_match.as_str(), tags);
             }
             " "
-        })
-        .to_string()
+        });
+        if let Cow::Owned(owned) = replaced {
+            cow = Cow::Owned(owned);
+        }
+    }
+
+    let mut out = String::with_capacity(if semantic_mode {
+        cow.len().min(MAX_SEARCH_TEXT_CHARS * 3)
+    } else {
+        cow.len().min(MAX_SNIPPET_SOURCE_CHARS * 3)
+    });
+    let mut pending_space = false;
+    let mut emitted_chars = 0usize;
+
+    for ch in cow.chars() {
+        let is_sep = ch.is_whitespace()
+            || matches!(ch, '*' | '_' | '`' | '~')
+            || (semantic_mode
+                && matches!(
+                    ch,
+                    '[' | ']' | '(' | ')' | '{' | '}' | '"' | '\'' | '|' | '\\' | '>'
+                ));
+        if is_sep {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if semantic_mode && emitted_chars >= MAX_SEARCH_TEXT_CHARS {
+                break;
+            }
+            out.push(' ');
+            emitted_chars += 1;
+            pending_space = false;
+        }
+        if semantic_mode {
+            if emitted_chars >= MAX_SEARCH_TEXT_CHARS {
+                break;
+            }
+            if ch.is_ascii() {
+                out.push(ch.to_ascii_lowercase());
+                emitted_chars += 1;
+            } else {
+                for lc in ch.to_lowercase() {
+                    if emitted_chars >= MAX_SEARCH_TEXT_CHARS {
+                        break;
+                    }
+                    out.push(lc);
+                    emitted_chars += 1;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+
+    out
+}
+
+fn normalize_semantic_text(
+    text: &str,
+    is_synthetic_record: bool,
+    url_tags: Option<&mut BTreeSet<String>>,
+) -> String {
+    strip_noise_and_urls(text, is_synthetic_record, url_tags, true)
 }
 
 fn collect_url_tags(url_text: &str, tags: &mut BTreeSet<String>) {
@@ -407,11 +456,14 @@ fn expand_alias_tags(
 }
 
 fn expand_command_tags(query_lower: &str, tag_tokens: &mut BTreeSet<String>) {
-    for command in ["q", "qc", "qq", "factcheck"] {
-        if query_lower.contains(&format!("/{command}"))
-            || query_lower.contains(&format!("command {command}"))
-        {
-            tag_tokens.insert(command_tag(command));
+    for (slash, phrase, tag) in [
+        ("/q", "command q", "command_q"),
+        ("/qc", "command qc", "command_qc"),
+        ("/qq", "command qq", "command_qq"),
+        ("/factcheck", "command factcheck", "command_factcheck"),
+    ] {
+        if query_lower.contains(slash) || query_lower.contains(phrase) {
+            tag_tokens.insert(tag.to_string());
         }
     }
 }
@@ -422,20 +474,22 @@ fn tokenize_search_text(text: &str) -> Vec<String> {
     }
 
     let mut tokens = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::new();
 
     for segment in JIEBA.cut(text, false) {
         let normalized = normalize_token(segment);
         if normalized.is_empty() || !token_should_be_indexed(&normalized) {
             continue;
         }
-        if seen.insert(normalized.clone()) {
+        if !seen.contains(&normalized) {
+            seen.insert(normalized.clone());
             tokens.push(normalized);
         }
     }
 
-    let existing_tokens = tokens.clone();
-    for token in existing_tokens {
+    let initial_len = tokens.len();
+    for idx in 0..initial_len {
+        let token = tokens[idx].clone();
         add_han_bigrams(&token, &mut tokens, &mut seen);
     }
     add_han_span_tokens(text, &mut tokens, &mut seen);
@@ -444,16 +498,25 @@ fn tokenize_search_text(text: &str) -> Vec<String> {
 }
 
 fn normalize_token(token: &str) -> String {
-    let trimmed = NON_TOKEN_EDGE_REGEX
-        .replace_all(token.trim(), "")
-        .to_string();
-    let lowered = trimmed
-        .trim_matches(|ch: char| ch == '#' || ch == '@')
-        .to_lowercase();
-    lowered
-        .chars()
-        .filter(|ch| ch.is_alphanumeric() || *ch == '_' || is_han(*ch))
-        .collect()
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch.is_ascii() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                out.push(ch.to_ascii_lowercase());
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                if lc.is_alphanumeric() || lc == '_' || is_han(lc) {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn token_should_be_indexed(token: &str) -> bool {
@@ -469,47 +532,63 @@ fn token_should_be_indexed(token: &str) -> bool {
     true
 }
 
-fn add_han_bigrams(token: &str, tokens: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+fn add_han_bigrams(token: &str, tokens: &mut Vec<String>, seen: &mut HashSet<String>) {
     if !token.chars().all(is_han) {
         return;
     }
 
-    let chars = token.chars().collect::<Vec<_>>();
-    if chars.len() < 2 {
+    let mut chars = token.chars();
+    let Some(mut prev) = chars.next() else {
         return;
-    }
-
-    for window in chars.windows(2) {
-        let bigram = window.iter().collect::<String>();
-        if seen.insert(bigram.clone()) {
-            tokens.push(bigram);
+    };
+    let mut buf = [0u8; 8];
+    for ch in chars {
+        let prev_len = prev.encode_utf8(&mut buf).len();
+        let cur_len = ch.encode_utf8(&mut buf[prev_len..]).len();
+        let bigram = std::str::from_utf8(&buf[..prev_len + cur_len]).expect("valid utf8 bigram");
+        if !seen.contains(bigram) {
+            let owned = bigram.to_string();
+            seen.insert(owned.clone());
+            tokens.push(owned);
         }
+        prev = ch;
     }
 }
 
-fn add_han_span_tokens(text: &str, tokens: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+fn add_han_span_tokens(text: &str, tokens: &mut Vec<String>, seen: &mut HashSet<String>) {
     let mut current = String::new();
+    let mut han_count = 0usize;
     for ch in text.chars() {
         if is_han(ch) {
             current.push(ch);
+            han_count += 1;
             continue;
         }
-        flush_han_span(&mut current, tokens, seen);
+        flush_han_span(&mut current, &mut han_count, tokens, seen);
     }
-    flush_han_span(&mut current, tokens, seen);
+    flush_han_span(&mut current, &mut han_count, tokens, seen);
 }
 
-fn flush_han_span(current: &mut String, tokens: &mut Vec<String>, seen: &mut BTreeSet<String>) {
-    if current.chars().count() < 2 {
+fn flush_han_span(
+    current: &mut String,
+    han_count: &mut usize,
+    tokens: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    if *han_count < 2 {
         current.clear();
+        *han_count = 0;
         return;
     }
 
-    if seen.insert(current.clone()) {
-        tokens.push(current.clone());
+    if !seen.contains(current.as_str()) {
+        let owned = current.clone();
+        seen.insert(owned.clone());
+        tokens.push(owned);
     }
     add_han_bigrams(current, tokens, seen);
     current.clear();
+    *han_count = 0;
 }
 
 fn build_search_text(normalized_semantic: &str, semantic_tokens: &[String]) -> Option<String> {
@@ -540,20 +619,64 @@ fn build_search_text(normalized_semantic: &str, semantic_tokens: &[String]) -> O
 }
 
 fn join_tokens(tokens: BTreeSet<String>) -> Option<String> {
-    let joined = tokens.into_iter().collect::<Vec<_>>().join(" ");
+    if tokens.is_empty() {
+        return None;
+    }
+    let total_len: usize = tokens.iter().map(String::len).sum::<usize>() + tokens.len() - 1;
+    let mut joined = String::with_capacity(total_len);
+    for token in tokens {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(&token);
+    }
     (!joined.trim().is_empty()).then_some(joined)
 }
 
 fn domain_tag(domain: &str) -> String {
-    format!("domain_{}", domain.replace('.', "_"))
+    let mut tag = String::with_capacity(7 + domain.len());
+    tag.push_str("domain_");
+    for ch in domain.chars() {
+        tag.push(if ch == '.' { '_' } else { ch });
+    }
+    tag
 }
 
 fn command_tag(command: &str) -> String {
-    format!("command_{command}")
+    let mut tag = String::with_capacity(8 + command.len());
+    let _ = write!(tag, "command_{command}");
+    tag
 }
 
+/// Zero-allocation Unicode `Script=Han` check, verified across all Unicode
+/// scalar values against `regex`'s `\p{Han}`.
+#[inline]
 fn is_han(ch: char) -> bool {
-    HAN_REGEX.is_match(&ch.to_string())
+    matches!(
+        ch as u32,
+        0x2E80..=0x2E99
+            | 0x2E9B..=0x2EF3
+            | 0x2F00..=0x2FD5
+            | 0x3005
+            | 0x3007
+            | 0x3021..=0x3029
+            | 0x3038..=0x303B
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFA6D
+            | 0xFA70..=0xFAD9
+            | 0x16FE2..=0x16FE3
+            | 0x16FF0..=0x16FF1
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B739
+            | 0x2B740..=0x2B81D
+            | 0x2B820..=0x2CEA1
+            | 0x2CEB0..=0x2EBE0
+            | 0x2EBF0..=0x2EE5D
+            | 0x2F800..=0x2FA1D
+            | 0x30000..=0x3134A
+            | 0x31350..=0x323AF
+    )
 }
 
 #[cfg(test)]
@@ -664,5 +787,18 @@ mod tests {
         assert!(!cleaned.contains("Telegraph content extracted"));
         assert!(!cleaned.contains("View it here"));
         assert!(!cleaned.contains("Model:"));
+    }
+
+    #[test]
+    fn is_han_matches_unicode_han_script_for_all_scalars() {
+        let re = Regex::new(r"\p{Han}").expect("valid Han regex");
+        let mut buf = [0u8; 4];
+        for cp in 0..=0x10_FFFF_u32 {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let s = ch.encode_utf8(&mut buf);
+            assert_eq!(is_han(ch), re.is_match(s), "is_han mismatch at U+{cp:04X}");
+        }
     }
 }

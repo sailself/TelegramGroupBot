@@ -307,20 +307,10 @@ fn build_usage_report(snapshot: &openai_codex::CodexUsageSnapshot) -> String {
                 limit.limit_name, limit.metered_feature
             ));
             if let Some(primary) = limit.primary.as_ref() {
-                lines.push(format!(
-                    "  primary ({}): {} used, resets {}",
-                    format_usage_window_duration(primary.limit_window_seconds, "5h"),
-                    format_usage_percent(primary.used_percent),
-                    format_usage_reset_at(primary.reset_at)
-                ));
+                append_usage_window(&mut lines, "  primary", primary, "5h");
             }
             if let Some(secondary) = limit.secondary.as_ref() {
-                lines.push(format!(
-                    "  secondary ({}): {} used, resets {}",
-                    format_usage_window_duration(secondary.limit_window_seconds, "weekly"),
-                    format_usage_percent(secondary.used_percent),
-                    format_usage_reset_at(secondary.reset_at)
-                ));
+                append_usage_window(&mut lines, "  secondary", secondary, "weekly");
             }
         }
     }
@@ -480,18 +470,24 @@ pub async fn codex_logout_handler(bot: Bot, state: AppState, message: Message) -
     Ok(())
 }
 
-pub async fn codex_model_handler(bot: Bot, state: AppState, message: Message) -> Result<()> {
-    if !check_codex_admin_access(&bot, &message, "codexmodel").await {
-        return Ok(());
+async fn require_codex_logged_in(bot: &Bot, message: &Message) -> bool {
+    if openai_codex::is_auth_ready() {
+        return true;
     }
-
-    if !openai_codex::is_auth_ready() {
-        bot.send_message(
+    let _ = bot
+        .send_message(
             message.chat.id,
             "Codex is not logged in yet. Run /codexlogin first.",
         )
         .reply_parameters(ReplyParameters::new(message.id))
-        .await?;
+        .await;
+    false
+}
+
+pub async fn codex_model_handler(bot: Bot, state: AppState, message: Message) -> Result<()> {
+    if !check_codex_admin_access(&bot, &message, "codexmodel").await
+        || !require_codex_logged_in(&bot, &message).await
+    {
         return Ok(());
     }
 
@@ -553,17 +549,9 @@ pub async fn codex_model_handler(bot: Bot, state: AppState, message: Message) ->
 }
 
 pub async fn codex_reasoning_handler(bot: Bot, state: AppState, message: Message) -> Result<()> {
-    if !check_codex_admin_access(&bot, &message, "codexreasoning").await {
-        return Ok(());
-    }
-
-    if !openai_codex::is_auth_ready() {
-        bot.send_message(
-            message.chat.id,
-            "Codex is not logged in yet. Run /codexlogin first.",
-        )
-        .reply_parameters(ReplyParameters::new(message.id))
-        .await?;
+    if !check_codex_admin_access(&bot, &message, "codexreasoning").await
+        || !require_codex_logged_in(&bot, &message).await
+    {
         return Ok(());
     }
     let account_id = match current_account_id() {
@@ -680,17 +668,9 @@ pub async fn codex_reasoning_handler(bot: Bot, state: AppState, message: Message
 }
 
 pub async fn codex_usage_handler(bot: Bot, message: Message) -> Result<()> {
-    if !check_codex_admin_access(&bot, &message, "codexusage").await {
-        return Ok(());
-    }
-
-    if !openai_codex::is_auth_ready() {
-        bot.send_message(
-            message.chat.id,
-            "Codex is not logged in yet. Run /codexlogin first.",
-        )
-        .reply_parameters(ReplyParameters::new(message.id))
-        .await?;
+    if !check_codex_admin_access(&bot, &message, "codexusage").await
+        || !require_codex_logged_in(&bot, &message).await
+    {
         return Ok(());
     }
 

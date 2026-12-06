@@ -141,7 +141,6 @@ fn pending_q_request(original_user_id: i64, timestamp: i64) -> PendingQRequest {
         chat_id: 123,
         message_id: 456,
         selection_message_id: 789,
-        original_user_id,
         llm_invocation_id: None,
         timestamp,
         command_timer: None,
@@ -153,13 +152,11 @@ fn pending_q_request(original_user_id: i64, timestamp: i64) -> PendingQRequest {
 fn reply_context_is_fenced_in_order_and_question_is_separate() {
     let mut request = pending_q_request(1, 0);
     let row = |id, text: &str| crate::db::models::MessageRow {
-        id,
         message_id: id,
         chat_id: 123,
         user_id: Some(1),
         username: Some("Alice".into()),
         text: Some(text.into()),
-        language: None,
         date: chrono::Utc::now(),
         reply_to_message_id: None,
         asks_ai: false,
@@ -230,13 +227,11 @@ fn qa_input_keeps_ancestor_urls_out_of_automatic_preparation() {
     let mut request = pending_q_request(1, 0);
     request.query = input.question;
     request.reply_context = Some(vec![crate::db::models::MessageRow {
-        id: 1,
         message_id: 1,
         chat_id: 123,
         user_id: None,
         username: None,
         text: Some(ancestor.into()),
-        language: None,
         date: chrono::Utc::now(),
         reply_to_message_id: None,
         asks_ai: false,
@@ -624,7 +619,7 @@ fn callback_take_uses_default_model_when_selection_arrives_after_timeout() {
     let PendingQRequestCallbackAction::UseDefault(request) = action else {
         panic!("expected expired callback to use the default model");
     };
-    assert_eq!(request.original_user_id, 10);
+    assert_eq!(request.user_id, 10);
     assert_eq!(pending.count(), 0);
 }
 
@@ -652,7 +647,7 @@ fn callback_take_consumes_pending_request_for_valid_selection() {
     let PendingQRequestCallbackAction::UseSelected(request) = action else {
         panic!("expected valid callback to use the selected model");
     };
-    assert_eq!(request.original_user_id, 10);
+    assert_eq!(request.user_id, 10);
     assert_eq!(pending.count(), 0);
 }
 

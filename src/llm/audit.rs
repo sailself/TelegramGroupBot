@@ -201,18 +201,10 @@ pub async fn record_llm_request_failure(
 }
 
 async fn persist_llm_request(audit_context: &LlmAuditContext, insert: LlmRequestInsert) {
-    let (provider, model, operation) = (
-        insert.provider.clone(),
-        insert.model.clone(),
-        insert.operation.clone(),
-    );
     if let Err(err) = audit_context.db.insert_llm_request(insert).await {
         warn!(
-            "Failed to persist llm request audit row: invocation_id={}, provider={}, model={}, operation={}, error={err}",
+            "Failed to persist llm request audit row: invocation_id={}, error={err}",
             audit_context.invocation_id,
-            provider,
-            model,
-            operation
         );
     }
 }

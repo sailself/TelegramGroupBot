@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -6,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
-use crate::agents::common::{call_step_json, map_bounded, ProgressHook};
+use crate::agents::common::{call_step_json, fence, map_bounded, ProgressHook};
 use crate::agents::qc::{compose_final_answer, QcAgentOutcome, QcPipelineResult, QcRequest};
 use crate::agents::step::{StepModel, WallClock};
 use crate::config::CONFIG;
@@ -250,8 +252,7 @@ fn format_topic_candidates(candidates: &[TopicCandidate]) -> String {
 }
 
 fn format_topic_composition_input(evidence: &serde_json::Value) -> String {
-    let payload = neutralize_closing_tag(&evidence.to_string(), "topic_evidence");
-    format!("<topic_evidence>\n{payload}\n</topic_evidence>")
+    fence("topic_evidence", &evidence.to_string())
 }
 
 fn parse_topic_bound(field: &str, value: &str) -> Result<DateTime<Utc>> {
@@ -567,26 +568,36 @@ fn topic_reduce_schema() -> serde_json::Value {
     })
 }
 
+#[derive(Serialize)]
+struct TopicChunkRow<'a> {
+    message_id: i64,
+    date_utc: String,
+    username: Option<&'a str>,
+    text: &'a str,
+    link: Option<String>,
+}
+
 fn format_topic_chunk(messages: &[MessageRow]) -> String {
-    let lines = messages
-        .iter()
-        .map(|message| {
-            serde_json::json!({
-                "message_id": message.message_id,
-                "date_utc": message.date.to_rfc3339(),
-                "username": message.username.as_deref(),
-                "text": message.text.as_deref().unwrap_or_default(),
-                "link": build_message_link(message.chat_id, message.message_id),
-            })
-            .to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut lines = String::with_capacity(messages.len() * 160);
+    for (idx, message) in messages.iter().enumerate() {
+        if idx > 0 {
+            lines.push('\n');
+        }
+        let row = TopicChunkRow {
+            message_id: message.message_id,
+            date_utc: message.date.to_rfc3339(),
+            username: message.username.as_deref(),
+            text: message.text.as_deref().unwrap_or_default(),
+            link: build_message_link(message.chat_id, message.message_id),
+        };
+        if let Ok(json_line) = serde_json::to_string(&row) {
+            lines.push_str(&json_line);
+        }
+    }
 
     // Neutralize the rendered chunk as a whole: every free-form field
     // (text and the Telegram display name alike) is untrusted.
-    let lines = neutralize_closing_tag(&lines, "chat_messages");
-    format!("<chat_messages>\n{lines}\n</chat_messages>")
+    fence("chat_messages", &lines)
 }
 
 async fn plan_topic_request(
@@ -633,31 +644,35 @@ async fn map_topic_chunks(
     progress: &mut ProgressReporter,
     clock: &WallClock,
 ) -> TopicMapAggregation {
-    let chunks: Vec<Vec<MessageRow>> = messages
-        .chunks(CONFIG.agents.tldr_chunk_size.max(1))
-        .map(<[MessageRow]>::to_vec)
+    let chunk_size = CONFIG.agents.tldr_chunk_size.max(1);
+    let shared_messages: Arc<[MessageRow]> = Arc::from(messages);
+    let chunk_ranges: Vec<Range<usize>> = (0..shared_messages.len())
+        .step_by(chunk_size)
+        .map(|start| start..(start + chunk_size).min(shared_messages.len()))
         .collect();
-    let chunk_lens: Vec<usize> = chunks.iter().map(Vec::len).collect();
+    let chunk_lens: Vec<usize> = chunk_ranges.iter().map(|range| range.len()).collect();
 
     let step_model = step_model.clone();
     let audit_context = audit_context.cloned();
     let results = map_bounded(
-        chunks,
+        chunk_ranges,
         MAX_TOPIC_MAP_CONCURRENCY,
         clock,
         Some(ProgressHook {
             reporter: progress,
             label: "Analyzing topic chunks...",
         }),
-        move |chunk_index, chunk| {
+        move |chunk_index, range| {
             let step_model = step_model.clone();
             let audit_context = audit_context.clone();
+            let shared_messages = Arc::clone(&shared_messages);
             async move {
+                let chunk = &shared_messages[range];
                 let allowed = chunk
                     .iter()
                     .map(|message| message.message_id)
                     .collect::<BTreeSet<_>>();
-                let input = format_topic_chunk(&chunk);
+                let input = format_topic_chunk(chunk);
                 let schema = topic_map_schema();
                 let response: TopicMapResponse =
                     call_step_json(crate::agents::step::StepCallRequest {
@@ -924,13 +939,11 @@ mod tests {
 
     fn message(id: i64, text: &str) -> MessageRow {
         MessageRow {
-            id,
             message_id: id,
             chat_id: -100123,
             user_id: Some(1),
             username: Some("alice".to_string()),
             text: Some(text.to_string()),
-            language: None,
             date: Utc.with_ymd_and_hms(2026, 7, 10, 12, 0, 0).unwrap(),
             reply_to_message_id: None,
             asks_ai: false,

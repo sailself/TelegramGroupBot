@@ -24,7 +24,7 @@ use super::payload::{
     build_responses_payload, summarize_output_items, summarize_responses_payload,
 };
 use super::sse::{
-    extract_response_output_items, interrupted_body_is_complete_sse, parse_sse_responses_body,
+    parse_completed_interrupted_sse, parse_sse_responses_body, response_output_items_slice,
 };
 
 const RESPONSES_RETRY_POLICY: RetryPolicy = RetryPolicy::linear(3, Duration::from_millis(900));
@@ -402,8 +402,9 @@ where
         .get("model")
         .and_then(|value| value.as_str())
         .unwrap_or("unknown");
+    let request_summary = summarize_responses_payload(&details.payload);
     let audit_metadata = json!({
-        "request_summary": summarize_responses_payload(&details.payload),
+        "request_summary": request_summary,
         "streaming_sse": details.streaming_sse,
         "timeout_secs": details.request_timeout_secs
     });
@@ -417,8 +418,7 @@ where
     .with_label(details.display_name);
     info!(
         "{} responses request starting: {}",
-        details.display_name,
-        summarize_responses_payload(&details.payload)
+        details.display_name, request_summary
     );
 
     let client = if details.streaming_sse {
@@ -435,6 +435,10 @@ where
     };
     let display_name = details.display_name;
     let streaming_sse = details.streaming_sse;
+    let serialized_payload = bytes::Bytes::from(
+        serde_json::to_vec(&details.payload)
+            .map_err(|err| anyhow!("Failed to serialize Responses payload: {err}"))?,
+    );
     let turn_state = parking_lot::Mutex::new(turn_state);
     let last_metadata = parking_lot::Mutex::new(None::<ResponsesResponseMetadata>);
 
@@ -451,6 +455,7 @@ where
             };
             let headers = resolve_headers();
             let turn_state = &turn_state;
+            let body_bytes = serialized_payload.clone();
             async move {
                 if let Some(refresh) = refresh {
                     refresh
@@ -463,7 +468,10 @@ where
                 if is_codex {
                     turn_state.lock().apply(&mut attempt_headers);
                 }
-                let mut request = client.post(&details.url).timeout(timeout);
+                let mut request = client
+                    .post(&details.url)
+                    .timeout(timeout)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json");
                 for (name, value) in &attempt_headers {
                     request = request.header(name, value);
                 }
@@ -479,7 +487,7 @@ where
                     attempt.number,
                     attempt.max_attempts
                 );
-                Ok(request.json(&details.payload))
+                Ok(request.body(body_bytes))
             }
         },
         |response| {
@@ -505,23 +513,24 @@ where
                 {
                     BodyRead::Complete(bytes) => bytes,
                     BodyRead::Interrupted { partial, error } => {
-                        if streaming_sse && interrupted_body_is_complete_sse(&partial) {
-                            warn!(
-                                "{} response framing ended after a valid response.completed event: model={}, headers=[{}], bytes={}, error={}",
-                                display_name,
-                                model,
-                                header_summary,
-                                partial.len(),
-                                error
-                            );
-                            partial
-                        } else {
-                            // An intermediary closing an idle chunked connection
-                            // mid-reasoning is transient. Re-issuing is safe: the
-                            // payload is unchanged and `store=false` left no
-                            // server-side state behind.
-                            return Err(error);
+                        if streaming_sse {
+                            if let Some(value) = parse_completed_interrupted_sse(&partial) {
+                                warn!(
+                                    "{} response framing ended after a valid response.completed event: model={}, headers=[{}], bytes={}, error={}",
+                                    display_name,
+                                    model,
+                                    header_summary,
+                                    partial.len(),
+                                    error
+                                );
+                                return Ok(value);
+                            }
                         }
+                        // An intermediary closing an idle chunked connection
+                        // mid-reasoning is transient. Re-issuing is safe: the
+                        // payload is unchanged and `store=false` left no
+                        // server-side state behind.
+                        return Err(error);
                     }
                 };
             let body = String::from_utf8(body_bytes).map_err(|err| {
@@ -563,13 +572,13 @@ where
     // Only a successful response carries model metadata worth acting on.
     let metadata = last_metadata.into_inner().unwrap_or_default();
     observe_response_metadata(details.provider, &metadata);
-    let output_items = extract_response_output_items(&value);
+    let output_items = response_output_items_slice(&value);
     info!(
         "{} responses request completed: model={}, output_items={}, output_summary=[{}]",
         display_name,
         model,
         output_items.len(),
-        summarize_output_items(&output_items)
+        summarize_output_items(output_items)
     );
     Ok(ResponsesApiResult {
         response: value,

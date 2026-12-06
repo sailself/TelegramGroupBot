@@ -12,7 +12,10 @@ use tracing::{debug, warn};
 
 use crate::config::{is_gemini_argon_model, CONFIG};
 use crate::llm::audit::{LlmAuditContext, LlmUsageRecord};
-use crate::llm::media::{detect_mime_type, download_media, MediaFile, MediaKind};
+use crate::llm::media::{
+    detect_mime_type, download_media_ordered, spawn_cwd_image_uploads, MediaFile, MediaKind,
+    MEDIA_DOWNLOAD_MAX_BYTES,
+};
 use crate::llm::tool_loop::{
     run_tool_loop, BoxFuture, ModelTurn, ToolCall, ToolProtocol, TurnDeadline,
 };
@@ -26,8 +29,8 @@ use crate::utils::text::truncate_for_log;
 
 mod response;
 mod video;
+use response::validate_text_response;
 pub(crate) use response::GeminiTextResponseError;
-use response::{decode_text_response, remove_thought_parts, validate_text_response};
 pub use video::{
     check_video_input_counts, generate_video_with_omni, VideoGenerationError,
     VideoGenerationRequest, VideoTask,
@@ -61,8 +64,6 @@ pub struct GeminiMusicGenerationResult {
 #[derive(Debug, Deserialize)]
 struct GeminiResponse {
     candidates: Option<Vec<GeminiCandidate>>,
-    #[serde(rename = "usageMetadata")]
-    usage_metadata: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,17 +86,9 @@ enum GeminiPart {
         #[serde(rename = "inlineData")]
         inline_data: GeminiInlineData,
     },
-    ExecutableCode {
-        #[serde(rename = "executableCode")]
-        executable_code: GeminiExecutableCode,
-    },
-    CodeExecutionResult {
-        #[serde(rename = "codeExecutionResult")]
-        code_execution_result: GeminiCodeExecutionResult,
-    },
     /// Anything else the API may add (function calls, thought signatures,
     /// file data). Kept so one unfamiliar part never fails the whole response.
-    Other(Value),
+    Other {},
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,20 +96,6 @@ enum GeminiPart {
 struct GeminiInlineData {
     mime_type: String,
     data: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GeminiExecutableCode {
-    code: Option<String>,
-    language: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GeminiCodeExecutionResult {
-    output: Option<String>,
-    outcome: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,71 +322,67 @@ fn summarize_gemini_payload(payload: &Value, system_prompt_label: Option<&str>) 
     Value::Object(summary)
 }
 
-fn summarize_gemini_response(response: &GeminiResponse) -> Value {
+fn summarize_gemini_response_value(response: &Value) -> Value {
     let mut text_parts = 0usize;
     let mut image_parts = 0usize;
     let mut other_parts: Vec<String> = Vec::new();
     let mut text_preview = None;
 
-    let candidates = response.candidates.as_deref().unwrap_or(&[]);
+    let candidates = response
+        .get("candidates")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     for candidate in candidates {
-        if let Some(content) = &candidate.content {
-            if let Some(parts) = &content.parts {
-                for part in parts {
-                    match part {
-                        GeminiPart::Text { text } => {
-                            text_parts += 1;
-                            if text_preview.is_none() && !text.trim().is_empty() {
-                                text_preview = Some(truncate_for_log(text, 200));
-                            }
-                        }
-                        GeminiPart::InlineData { inline_data } => {
-                            if inline_data.mime_type.starts_with("image/") {
-                                image_parts += 1;
-                            }
-                        }
-                        GeminiPart::ExecutableCode { executable_code } => {
-                            if text_preview.is_none() {
-                                if let Some(code) = executable_code.code.as_deref() {
-                                    if !code.trim().is_empty() {
-                                        text_preview = Some(truncate_for_log(code, 200));
-                                    }
-                                }
-                            }
-                        }
-                        GeminiPart::CodeExecutionResult {
-                            code_execution_result,
-                        } => {
-                            if text_preview.is_none() {
-                                if let Some(output) = code_execution_result.output.as_deref() {
-                                    if !output.trim().is_empty() {
-                                        text_preview = Some(truncate_for_log(output, 200));
-                                    }
-                                }
-                            }
-                        }
-                        GeminiPart::Other(part) => {
-                            // Record which unfamiliar keys the API sent (e.g.
-                            // "functionCall", "thoughtSignature") without the payload.
-                            let keys = part
-                                .as_object()
-                                .map(|object| object.keys().cloned().collect::<Vec<_>>())
-                                .unwrap_or_default();
-                            other_parts.push(keys.join("+"));
-                        }
-                    }
+        let Some(parts) = candidate
+            .pointer("/content/parts")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for part in parts {
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                text_parts += 1;
+                if text_preview.is_none() && !text.trim().is_empty() {
+                    text_preview = Some(truncate_for_log(text, 200));
                 }
+            } else if let Some(inline_data) = part.get("inlineData") {
+                if inline_data
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .is_some_and(|mime| mime.starts_with("image/"))
+                {
+                    image_parts += 1;
+                }
+            } else if let Some(code) = part.pointer("/executableCode/code").and_then(Value::as_str)
+            {
+                if text_preview.is_none() && !code.trim().is_empty() {
+                    text_preview = Some(truncate_for_log(code, 200));
+                }
+            } else if let Some(output) = part
+                .pointer("/codeExecutionResult/output")
+                .and_then(Value::as_str)
+            {
+                if text_preview.is_none() && !output.trim().is_empty() {
+                    text_preview = Some(truncate_for_log(output, 200));
+                }
+            } else if let Some(object) = part.as_object() {
+                let keys = object.keys().map(String::as_str).collect::<Vec<_>>();
+                other_parts.push(keys.join("+"));
             }
         }
     }
 
     json!({
-        "candidates": response.candidates.as_ref().map(|candidates| candidates.len()).unwrap_or(0),
+        "candidates": candidates.len(),
         "textParts": text_parts,
         "imageParts": image_parts,
         "otherParts": other_parts,
         "textPreview": text_preview,
-        "hasUsageMetadata": response.usage_metadata.is_some()
+        "hasUsageMetadata": response.get("usageMetadata").is_some_and(|v| !v.is_null())
     })
 }
 
@@ -545,19 +520,23 @@ async fn upload_file_bytes_at(
     .await?;
 
     let upload_url = upload_url.as_str();
+    let upload_bytes = bytes::Bytes::copy_from_slice(bytes);
     let finalize_call =
         LlmCall::untracked("gemini", "file-upload-finalize").with_redaction(redact_gemini_api_key);
     let payload: GeminiFileResponse = call_with_retry(
         &finalize_call,
         &GEMINI_FILE_RETRY_POLICY,
-        |_| async move {
-            Ok(get_http_client()
-                .post(upload_url)
-                .header("X-Goog-Upload-Command", "upload, finalize")
-                .header("X-Goog-Upload-Offset", "0")
-                .header("Content-Length", content_length)
-                .timeout(GEMINI_UPLOAD_TIMEOUT)
-                .body(bytes.to_vec()))
+        |_| {
+            let body_bytes = upload_bytes.clone();
+            async move {
+                Ok(get_http_client()
+                    .post(upload_url)
+                    .header("X-Goog-Upload-Command", "upload, finalize")
+                    .header("X-Goog-Upload-Offset", "0")
+                    .header("Content-Length", content_length)
+                    .timeout(GEMINI_UPLOAD_TIMEOUT)
+                    .body(body_bytes))
+            }
         },
         |_| {},
         |response| read_json::<GeminiFileResponse>(response, "gemini"),
@@ -705,28 +684,9 @@ async fn upload_media_files(files: &[MediaFile]) -> Result<Vec<UploadedFileRef>>
     Ok(uploaded.into_iter().map(|(_, file_ref)| file_ref).collect())
 }
 
-fn build_gemini_parts(
-    user_content: &str,
-    image_data_list: &[Vec<u8>],
-    video_data: Option<&[u8]>,
-    audio_data: Option<&[u8]>,
-    youtube_urls: &[String],
-    text_after_media: bool,
-) -> Vec<serde_json::Value> {
-    let mut parts = Vec::new();
-    let text_part = json!({ "text": user_content });
-
-    if !text_after_media {
-        parts.push(text_part.clone());
-    }
-
-    for url in youtube_urls {
-        parts.push(json!({
-            "fileData": {
-                "fileUri": url
-            }
-        }));
-    }
+fn build_gemini_parts(user_content: &str, image_data_list: &[Vec<u8>]) -> Vec<serde_json::Value> {
+    let mut parts = Vec::with_capacity(image_data_list.len() + 1);
+    parts.push(json!({ "text": user_content }));
 
     for image_data in image_data_list {
         let mime_type = detect_mime_type(image_data).unwrap_or_else(|| "image/png".to_string());
@@ -737,32 +697,6 @@ fn build_gemini_parts(
                 "data": encoded
             }
         }));
-    }
-
-    if let Some(video_bytes) = video_data {
-        let mime_type = detect_mime_type(video_bytes).unwrap_or_else(|| "video/mp4".to_string());
-        let encoded = general_purpose::STANDARD.encode(video_bytes);
-        parts.push(json!({
-            "inlineData": {
-                "mimeType": mime_type,
-                "data": encoded
-            }
-        }));
-    }
-
-    if let Some(audio_bytes) = audio_data {
-        let mime_type = detect_mime_type(audio_bytes).unwrap_or_else(|| "audio/mpeg".to_string());
-        let encoded = general_purpose::STANDARD.encode(audio_bytes);
-        parts.push(json!({
-            "inlineData": {
-                "mimeType": mime_type,
-                "data": encoded
-            }
-        }));
-    }
-
-    if text_after_media {
-        parts.push(text_part);
     }
 
     parts
@@ -804,63 +738,6 @@ fn build_gemini_file_parts(
     parts
 }
 
-fn extract_text_from_response(response: GeminiResponse) -> String {
-    let mut text_parts = Vec::new();
-    let mut fallback_parts = Vec::new();
-    for candidate in response.candidates.unwrap_or_default() {
-        if let Some(content) = candidate.content {
-            if let Some(parts) = content.parts {
-                for part in parts {
-                    match part {
-                        GeminiPart::Text { text } if !text.trim().is_empty() => {
-                            text_parts.push(text);
-                        }
-                        GeminiPart::ExecutableCode { executable_code } => {
-                            if let Some(language) = executable_code
-                                .language
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|value| !value.is_empty())
-                            {
-                                debug!(%language, "Gemini response included executable code");
-                            }
-                            if let Some(code) = executable_code.code.as_deref() {
-                                if !code.trim().is_empty() {
-                                    fallback_parts.push(code.to_string());
-                                }
-                            }
-                        }
-                        GeminiPart::CodeExecutionResult {
-                            code_execution_result,
-                        } => {
-                            if let Some(outcome) = code_execution_result
-                                .outcome
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|value| !value.is_empty())
-                            {
-                                debug!(%outcome, "Gemini response included code execution result");
-                            }
-                            if let Some(output) = code_execution_result.output.as_deref() {
-                                if !output.trim().is_empty() {
-                                    fallback_parts.push(output.to_string());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-
-    if text_parts.is_empty() {
-        fallback_parts.join("\n")
-    } else {
-        text_parts.join("\n")
-    }
-}
-
 fn extract_images_from_response(response: GeminiResponse) -> Vec<Vec<u8>> {
     let mut images = Vec::new();
     for candidate in response.candidates.unwrap_or_default() {
@@ -881,28 +758,9 @@ fn extract_images_from_response(response: GeminiResponse) -> Vec<Vec<u8>> {
     images
 }
 
-async fn call_gemini_api(
-    model: &str,
-    payload: serde_json::Value,
-    system_prompt_label: Option<&str>,
-    audit_context: Option<&LlmAuditContext>,
-    operation: &str,
-) -> Result<GeminiResponse> {
-    let value = call_gemini_api_value(
-        model,
-        payload,
-        system_prompt_label,
-        audit_context,
-        operation,
-    )
-    .await?;
-    let parsed = decode_text_response(value)?;
-    Ok(parsed)
-}
-
 async fn call_gemini_api_with_timeout(
     model: &str,
-    payload: serde_json::Value,
+    payload: &Value,
     system_prompt_label: Option<&str>,
     timeout: Duration,
     audit_context: Option<&LlmAuditContext>,
@@ -924,7 +782,7 @@ async fn call_gemini_api_with_timeout(
 
 async fn call_gemini_api_value(
     model: &str,
-    payload: serde_json::Value,
+    payload: &Value,
     system_prompt_label: Option<&str>,
     audit_context: Option<&LlmAuditContext>,
     operation: &str,
@@ -942,7 +800,7 @@ async fn call_gemini_api_value(
 
 async fn call_gemini_api_value_with_timeout(
     model: &str,
-    payload: serde_json::Value,
+    payload: &Value,
     system_prompt_label: Option<&str>,
     timeout: Duration,
     audit_context: Option<&LlmAuditContext>,
@@ -959,20 +817,24 @@ async fn call_gemini_api_value_with_timeout(
         .with_redaction(redact_gemini_api_key);
 
     if tracing::enabled!(tracing::Level::DEBUG) {
-        let payload_summary = summarize_gemini_payload(&payload, system_prompt_label);
+        let payload_summary = summarize_gemini_payload(payload, system_prompt_label);
         debug!(target: "llm.gemini", model = model, payload = %payload_summary);
     }
 
-    let payload = &payload;
+    let serialized_payload = bytes::Bytes::from(serde_json::to_vec(payload)?);
     let value = call_with_retry(
         &call,
         &GEMINI_RETRY_POLICY,
-        |_| async move {
-            Ok(get_http_client()
-                .post(url)
-                .header("x-goog-api-key", CONFIG.gemini.api_key.as_str())
-                .timeout(timeout)
-                .json(payload))
+        |_| {
+            let body_bytes = serialized_payload.clone();
+            async move {
+                Ok(get_http_client()
+                    .post(url)
+                    .header("x-goog-api-key", CONFIG.gemini.api_key.as_str())
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .timeout(timeout)
+                    .body(body_bytes))
+            }
         },
         |_| {},
         |response| read_json::<Value>(response, "gemini"),
@@ -981,17 +843,7 @@ async fn call_gemini_api_value_with_timeout(
     .await?;
 
     if tracing::enabled!(tracing::Level::DEBUG) {
-        let mut summary_value = value.clone();
-        remove_thought_parts(&mut summary_value);
-        let parsed = serde_json::from_value::<GeminiResponse>(summary_value).ok();
-        let response_summary = parsed
-            .as_ref()
-            .map(summarize_gemini_response)
-            .unwrap_or_else(|| {
-                json!({
-                    "responseDecodeFailed": true
-                })
-            });
+        let response_summary = summarize_gemini_response_value(&value);
         debug!(target: "llm.gemini", model = model, response = %response_summary);
     }
 
@@ -1067,8 +919,7 @@ fn extract_music_generation_result(
     }
 
     if lyric_parts.is_empty() && !note_parts.is_empty() {
-        lyric_parts = note_parts.clone();
-        note_parts.clear();
+        lyric_parts = std::mem::take(&mut note_parts);
     }
 
     let audio_bytes =
@@ -1093,39 +944,35 @@ fn extract_text_from_response_value(response: &Value) -> String {
     let candidates = response
         .get("candidates")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     for candidate in candidates {
-        let parts = candidate
-            .get("content")
-            .and_then(|content| content.get("parts"))
+        let Some(parts) = candidate
+            .pointer("/content/parts")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        else {
+            continue;
+        };
         for part in parts {
             if part.get("thought").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
             if let Some(text) = part.get("text").and_then(Value::as_str) {
                 if !text.trim().is_empty() {
-                    text_parts.push(text.to_string());
+                    text_parts.push(text);
                 }
-            } else if let Some(code) = part
-                .get("executableCode")
-                .and_then(|value| value.get("code"))
-                .and_then(Value::as_str)
+            } else if let Some(code) = part.pointer("/executableCode/code").and_then(Value::as_str)
             {
                 if !code.trim().is_empty() {
-                    fallback_parts.push(code.to_string());
+                    fallback_parts.push(code);
                 }
             } else if let Some(output) = part
-                .get("codeExecutionResult")
-                .and_then(|value| value.get("output"))
+                .pointer("/codeExecutionResult/output")
                 .and_then(Value::as_str)
             {
                 if !output.trim().is_empty() {
-                    fallback_parts.push(output.to_string());
+                    fallback_parts.push(output);
                 }
             }
         }
@@ -1316,8 +1163,8 @@ fn gemini_tool_call(function_call: &Value) -> ToolCall {
     }
 }
 
-fn decode_gemini_turn(response: &Value) -> Result<ModelTurn<Value>> {
-    validate_text_response(response, true)?;
+fn decode_gemini_turn_with(response: &Value, allow_tools: bool) -> Result<ModelTurn<Value>> {
+    validate_text_response(response, allow_tools)?;
     let content = extract_candidate_content(response)
         .ok_or_else(|| anyhow!("Gemini tool response did not include candidate content"))?;
     let function_calls = extract_function_calls(&content);
@@ -1327,6 +1174,11 @@ fn decode_gemini_turn(response: &Value) -> Result<ModelTurn<Value>> {
         tool_calls,
         transcript: vec![content],
     })
+}
+
+#[cfg(test)]
+fn decode_gemini_turn(response: &Value) -> Result<ModelTurn<Value>> {
+    decode_gemini_turn_with(response, true)
 }
 
 /// Gemini half of the shared tool loop.
@@ -1374,17 +1226,15 @@ impl ToolProtocol for GeminiProtocol<'_> {
 
             let response = call_gemini_api_value_with_timeout(
                 self.model,
-                payload,
+                &payload,
                 self.system_prompt_label,
                 request_timeout,
                 self.audit_context,
                 "call_gemini_with_tool_runtime",
             )
             .await?;
-            if tools.is_none_or(|tools| tools.is_empty()) {
-                validate_text_response(&response, false)?;
-            }
-            decode_gemini_turn(&response)
+            let allow_tools = !tools.is_none_or(<[Value]>::is_empty);
+            decode_gemini_turn_with(&response, allow_tools)
         })
     }
 
@@ -1493,7 +1343,7 @@ pub async fn call_gemini_model_simple(
 
     let response = call_gemini_api_value(
         model,
-        payload,
+        &payload,
         system_prompt_label,
         audit_context,
         operation,
@@ -1576,12 +1426,9 @@ pub async fn call_gemini(request: GeminiCallRequest<'_>) -> Result<GeminiCallRes
         system_prompt_label,
         audit_context,
     } = request;
-    let content = user_content.to_string();
-
     let has_video_or_audio = files
         .iter()
         .any(|file| matches!(file.kind, MediaKind::Video | MediaKind::Audio));
-
     let uploaded_files = if files.is_empty() {
         Vec::new()
     } else {
@@ -1589,7 +1436,12 @@ pub async fn call_gemini(request: GeminiCallRequest<'_>) -> Result<GeminiCallRes
     };
 
     let text_after_media = !uploaded_files.is_empty() || !youtube_urls.is_empty();
-    let parts = build_gemini_file_parts(&content, &uploaded_files, &youtube_urls, text_after_media);
+    let parts = build_gemini_file_parts(
+        user_content,
+        &uploaded_files,
+        &youtube_urls,
+        text_after_media,
+    );
     let tools = {
         let mut tools = Vec::new();
         if !has_video_or_audio && youtube_urls.is_empty() {
@@ -1622,15 +1474,16 @@ pub async fn call_gemini(request: GeminiCallRequest<'_>) -> Result<GeminiCallRes
     };
 
     let primary_attempt = async {
-        let response = call_gemini_api(
+        let response = call_gemini_api_value(
             primary_model,
-            payload.clone(),
+            &payload,
             system_prompt_label,
             audit_context,
             primary_operation,
         )
         .await?;
-        Ok::<_, anyhow::Error>(extract_text_from_response(response))
+        validate_text_response(&response, false)?;
+        Ok::<_, anyhow::Error>(extract_text_from_response_value(&response))
     }
     .await;
 
@@ -1695,9 +1548,11 @@ async fn run_gemini_model_fallbacks(
                 max_attempts = target.attempts,
                 "Trying Gemini fallback after failure: {last_error}"
             );
-            let response = call_gemini_api(
+            let fallback_payload =
+                payload_for_model(payload, target.model, &CONFIG.gemini.thinking_level);
+            let response = call_gemini_api_value(
                 target.model,
-                payload_for_model(payload, target.model, &CONFIG.gemini.thinking_level),
+                &fallback_payload,
                 system_prompt_label,
                 audit_context,
                 target.operation,
@@ -1705,10 +1560,11 @@ async fn run_gemini_model_fallbacks(
             .await;
             match response {
                 Ok(response) => {
+                    validate_text_response(&response, false)?;
                     return Ok(GeminiCallResult {
-                        text: extract_text_from_response(response),
+                        text: extract_text_from_response_value(&response),
                         model_used: target.model.to_string(),
-                    })
+                    });
                 }
                 Err(error) => {
                     let retryable = gemini_error_allows_model_fallback(&error);
@@ -1739,21 +1595,18 @@ pub async fn generate_image_with_gemini(
     if let Err(err) = ensure_gemini_api_available() {
         return Err(ImageGenerationError(err.to_string()));
     }
-    let mut images = Vec::new();
-    for url in image_urls {
-        if let Some(data) = download_media(url).await {
-            images.push(data);
-        }
-    }
+    let images: Vec<Vec<u8>> = download_media_ordered(image_urls, MEDIA_DOWNLOAD_MAX_BYTES, 4)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
 
-    let base_instruction = if images.is_empty() {
+    let system_instruction = if images.is_empty() {
         "Generate an image from the prompt. Respond with an image, not text."
     } else {
         "Edit the provided images according to the prompt. Respond with an image, not text."
     };
-
-    let system_instruction = base_instruction.to_string();
-    let parts = build_gemini_parts(prompt, &images, None, None, &[], false);
+    let parts = build_gemini_parts(prompt, &images);
     let mut generation_config = json!({
         "responseModalities": ["IMAGE"]
     });
@@ -1774,7 +1627,7 @@ pub async fn generate_image_with_gemini(
     let model = &CONFIG.gemini.image_model;
     let response = call_gemini_api_with_timeout(
         model,
-        payload,
+        &payload,
         Some("image_generation_system_prompt"),
         gemini_image_generation_timeout(),
         audit_context,
@@ -1792,17 +1645,7 @@ pub async fn generate_image_with_gemini(
     }
 
     if upload_to_cwd && !CONFIG.cwd_pw.api_key.trim().is_empty() {
-        for image in &images {
-            let mime_type = detect_mime_type(image).unwrap_or_else(|| "image/png".to_string());
-            let _ = crate::tools::cwd_uploader::upload_image_bytes_to_cwd(
-                image,
-                &CONFIG.cwd_pw.api_key,
-                &mime_type,
-                Some(model.as_str()),
-                Some(prompt),
-            )
-            .await;
-        }
+        spawn_cwd_image_uploads(images.clone(), model.clone(), prompt.to_string());
     }
 
     Ok(images)
@@ -1836,7 +1679,7 @@ pub async fn generate_music_with_lyria(
 
     let response = call_gemini_api_with_timeout(
         model,
-        payload,
+        &payload,
         Some("lyria_music_generation"),
         Duration::from_secs(LYRIA_GENERATION_TIMEOUT_SECS),
         audit_context,
@@ -1972,15 +1815,17 @@ mod tests {
 
     #[test]
     fn unknown_response_parts_do_not_break_text_extraction() {
-        let response: GeminiResponse = serde_json::from_value(json!({
+        let response = json!({
             "candidates": [{ "content": { "parts": [
                 { "functionCall": { "name": "web_search", "args": {} } },
                 { "text": "visible answer" }
             ] } }]
-        }))
-        .expect("unknown part kinds must deserialize");
+        });
 
-        assert_eq!(extract_text_from_response(response), "visible answer");
+        assert_eq!(
+            extract_text_from_response_value(&response),
+            "visible answer"
+        );
     }
 
     #[test]

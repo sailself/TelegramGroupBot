@@ -11,9 +11,10 @@ use teloxide::RequestError;
 use tracing::{error, warn};
 
 use crate::config::CONFIG;
-use crate::handlers::access::{check_access_control, is_rate_limited};
+use crate::handlers::access::{check_access_control, check_rate_limited, message_user_id};
 use crate::handlers::content::create_telegraph_page;
 use crate::handlers::image::IMAGE_CAPTION_LIMIT;
+use crate::handlers::persona::format_user_history;
 use crate::llm::audit::create_command_audit_context;
 use crate::llm::{call_gemini, generate_music_with_lyria, GeminiCallRequest};
 use crate::state::AppState;
@@ -73,23 +74,18 @@ struct MysongLanguageSelection {
     fallback_notice: Option<String>,
 }
 
-fn format_user_history_for_mysong(history: &[crate::db::models::MessageRow]) -> String {
-    let mut lines = String::new();
-    for msg in history {
-        let timestamp = msg.date.format("%Y-%m-%d %H:%M:%S");
-        let text = msg.text.as_deref().unwrap_or_default();
-        lines.push_str(&format!("{}: {}\n", timestamp, text));
-    }
-    format!(
-        "Here is the user's recent chat history in this group:\n\n{}",
-        crate::llm::prompting::wrap_chat_history(&lines)
-    )
-}
-
-fn note_mentions_any(note: &str, ascii_keywords: &[&str], native_keywords: &[&str]) -> bool {
-    let lower = note.to_ascii_lowercase();
-    ascii_keywords.iter().any(|keyword| lower.contains(keyword))
-        || native_keywords.iter().any(|keyword| note.contains(keyword))
+fn note_mentions_any(
+    lower_note: &str,
+    raw_note: &str,
+    ascii_keywords: &[&str],
+    native_keywords: &[&str],
+) -> bool {
+    ascii_keywords
+        .iter()
+        .any(|keyword| lower_note.contains(keyword))
+        || native_keywords
+            .iter()
+            .any(|keyword| raw_note.contains(keyword))
 }
 
 fn resolve_mysong_language(note: Option<&str>) -> MysongLanguageSelection {
@@ -99,26 +95,31 @@ fn resolve_mysong_language(note: Option<&str>) -> MysongLanguageSelection {
             fallback_notice: None,
         };
     };
+    let lower = note.to_ascii_lowercase();
 
-    for (display_name, ascii_keywords, native_keywords) in [
-        ("English", vec!["english"], vec!["英语", "英文"]),
-        ("German", vec!["german"], vec!["德语", "德文"]),
-        ("Spanish", vec!["spanish"], vec!["西班牙语", "西语", "西文"]),
-        ("French", vec!["french"], vec!["法语", "法文"]),
-        ("Hindi", vec!["hindi"], vec!["印地语", "印度语"]),
+    for &(display_name, ascii_keywords, native_keywords) in &[
+        ("English", &["english"][..], &["英语", "英文"][..]),
+        ("German", &["german"][..], &["德语", "德文"][..]),
+        (
+            "Spanish",
+            &["spanish"][..],
+            &["西班牙语", "西语", "西文"][..],
+        ),
+        ("French", &["french"][..], &["法语", "法文"][..]),
+        ("Hindi", &["hindi"][..], &["印地语", "印度语"][..]),
         (
             "Japanese",
-            vec!["japanese", "j-pop", "anime song", "anisong"],
-            vec!["日语", "日文", "日本语", "日语歌", "日文歌", "日本动漫"],
+            &["japanese", "j-pop", "anime song", "anisong"][..],
+            &["日语", "日文", "日本语", "日语歌", "日文歌", "日本动漫"][..],
         ),
         (
             "Korean",
-            vec!["korean", "k-pop"],
-            vec!["韩语", "韓語", "韩文", "韓文"],
+            &["korean", "k-pop"][..],
+            &["韩语", "韓語", "韩文", "韓文"][..],
         ),
-        ("Portuguese", vec!["portuguese"], vec!["葡语", "葡萄牙语"]),
+        ("Portuguese", &["portuguese"][..], &["葡语", "葡萄牙语"][..]),
     ] {
-        if note_mentions_any(note, &ascii_keywords, &native_keywords) {
+        if note_mentions_any(&lower, note, ascii_keywords, native_keywords) {
             return MysongLanguageSelection {
                 target_language: display_name,
                 fallback_notice: None,
@@ -126,19 +127,19 @@ fn resolve_mysong_language(note: Option<&str>) -> MysongLanguageSelection {
         }
     }
 
-    for (display_name, ascii_keywords, native_keywords) in [
+    for &(display_name, ascii_keywords, native_keywords) in &[
         (
             "Chinese",
-            vec!["chinese", "mandarin", "cantonese"],
-            vec!["中文", "汉语", "漢語", "国语", "國語", "粤语", "粵語"],
+            &["chinese", "mandarin", "cantonese"][..],
+            &["中文", "汉语", "漢語", "国语", "國語", "粤语", "粵語"][..],
         ),
-        ("Italian", vec!["italian"], vec!["意大利语", "意语"]),
-        ("Arabic", vec!["arabic"], vec!["阿拉伯语"]),
-        ("Russian", vec!["russian"], vec!["俄语", "俄文"]),
-        ("Turkish", vec!["turkish"], vec!["土耳其语"]),
-        ("Vietnamese", vec!["vietnamese"], vec!["越南语"]),
+        ("Italian", &["italian"][..], &["意大利语", "意语"][..]),
+        ("Arabic", &["arabic"][..], &["阿拉伯语"][..]),
+        ("Russian", &["russian"][..], &["俄语", "俄文"][..]),
+        ("Turkish", &["turkish"][..], &["土耳其语"][..]),
+        ("Vietnamese", &["vietnamese"][..], &["越南语"][..]),
     ] {
-        if note_mentions_any(note, &ascii_keywords, &native_keywords) {
+        if note_mentions_any(&lower, note, ascii_keywords, native_keywords) {
             return MysongLanguageSelection {
                 target_language: MYSONG_DEFAULT_LANGUAGE,
                 fallback_notice: Some(format!(
@@ -181,17 +182,17 @@ fn build_mysong_prompt_request(
 }
 
 fn audio_file_name_for_mime(mime_type: &str) -> &'static str {
-    match mime_type.trim().to_ascii_lowercase().as_str() {
-        "audio/wav" | "audio/x-wav" => "mysong.wav",
-        _ => "mysong.mp3",
+    let trimmed = mime_type.trim();
+    if trimmed.eq_ignore_ascii_case("audio/wav") || trimmed.eq_ignore_ascii_case("audio/x-wav") {
+        "mysong.wav"
+    } else {
+        "mysong.mp3"
     }
 }
 
 fn audio_should_use_send_audio(mime_type: &str) -> bool {
-    matches!(
-        mime_type.trim().to_ascii_lowercase().as_str(),
-        "audio/mpeg" | "audio/mp3"
-    )
+    let trimmed = mime_type.trim();
+    trimmed.eq_ignore_ascii_case("audio/mpeg") || trimmed.eq_ignore_ascii_case("audio/mp3")
 }
 
 fn build_mysong_lyrics_message(
@@ -250,7 +251,7 @@ type TelegramSendFuture = Pin<Box<dyn Future<Output = Result<Message, RequestErr
 async fn send_audio_file_with_retry(
     bot: &Bot,
     chat_id: ChatId,
-    audio_bytes: &[u8],
+    audio_bytes: Vec<u8>,
     mime_type: &str,
     caption: Option<&str>,
     reply_to: Option<MessageId>,
@@ -258,9 +259,10 @@ async fn send_audio_file_with_retry(
     let file_name = audio_file_name_for_mime(mime_type);
     let send_audio = audio_should_use_send_audio(mime_type);
     let caption = caption.filter(|value| !value.trim().is_empty());
+    let input = InputFile::memory(audio_bytes).file_name(file_name);
 
     retry_telegram("send_audio/document", || {
-        let input = InputFile::memory(audio_bytes.to_vec()).file_name(file_name.to_string());
+        let input = input.clone();
         let future: TelegramSendFuture = if send_audio {
             let mut request = bot.send_audio(chat_id, input);
             if let Some(reply_to) = reply_to {
@@ -354,18 +356,8 @@ pub async fn mysong_handler(
         return Ok(());
     }
 
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok())
-        .unwrap_or_default();
-    if is_rate_limited(user_id) {
-        bot.send_message(
-            message.chat.id,
-            "Rate limit exceeded. Please try again later.",
-        )
-        .reply_parameters(ReplyParameters::new(message.id))
-        .await?;
+    let user_id = message_user_id(&message);
+    if check_rate_limited(&bot, &message, user_id).await {
         return Ok(());
     }
     let _heavy_permit = state.acquire_heavy_command_permit().await;
@@ -380,7 +372,7 @@ pub async fn mysong_handler(
     .await?;
 
     let result: Result<()> = async {
-        let _chat_action =
+        let typing_chat_action =
             start_chat_action_heartbeat(bot.clone(), message.chat.id, ChatAction::Typing);
 
         let history = state
@@ -389,7 +381,6 @@ pub async fn mysong_handler(
                 message.chat.id.0,
                 user_id,
                 CONFIG.limits.user_history_message_count,
-                true,
             )
             .await?;
 
@@ -406,7 +397,7 @@ pub async fn mysong_handler(
         }
         let audit_context = create_command_audit_context(&state, &message, "mysong").await;
 
-        let formatted_history = format_user_history_for_mysong(&history);
+        let formatted_history = format_user_history(&history);
         let language_selection = resolve_mysong_language(note.as_deref());
 
         let persona_summary = retry_mysong_llm_step(
@@ -488,6 +479,7 @@ pub async fn mysong_handler(
         )
         .await?;
 
+        drop(typing_chat_action);
         let _upload_chat_action =
             start_chat_action_heartbeat(bot.clone(), message.chat.id, ChatAction::UploadDocument);
         let lyrics_message = build_mysong_lyrics_message(
@@ -504,7 +496,7 @@ pub async fn mysong_handler(
         send_audio_file_with_retry(
             &bot,
             message.chat.id,
-            &song.audio_bytes,
+            song.audio_bytes,
             &song.audio_mime_type,
             Some(&audio_caption),
             Some(message.id),

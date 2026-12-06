@@ -38,16 +38,22 @@ impl std::str::FromStr for ThirdPartyProvider {
     type Err = anyhow::Error;
 
     fn from_str(value: &str) -> Result<Self> {
-        match value.trim().to_lowercase().as_str() {
-            "openrouter" => Ok(ThirdPartyProvider::OpenRouter),
-            "nvidia" => Ok(ThirdPartyProvider::Nvidia),
-            "ollama" => Ok(ThirdPartyProvider::Ollama),
-            "openai" => Ok(ThirdPartyProvider::OpenAI),
-            "openai-codex" => Ok(ThirdPartyProvider::OpenAICodex),
-            other => Err(anyhow::anyhow!(
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("openrouter") {
+            Ok(ThirdPartyProvider::OpenRouter)
+        } else if trimmed.eq_ignore_ascii_case("nvidia") {
+            Ok(ThirdPartyProvider::Nvidia)
+        } else if trimmed.eq_ignore_ascii_case("ollama") {
+            Ok(ThirdPartyProvider::Ollama)
+        } else if trimmed.eq_ignore_ascii_case("openai") {
+            Ok(ThirdPartyProvider::OpenAI)
+        } else if trimmed.eq_ignore_ascii_case("openai-codex") {
+            Ok(ThirdPartyProvider::OpenAICodex)
+        } else {
+            Err(anyhow::anyhow!(
                 "Unsupported third-party model provider '{}'",
-                other
-            )),
+                trimmed
+            ))
         }
     }
 }
@@ -84,7 +90,7 @@ pub struct ThirdPartyModelConfig {
     pub tools: bool,
 }
 
-pub fn qualify_third_party_model_id(provider: ThirdPartyProvider, model: &str) -> String {
+fn qualify_third_party_model_id(provider: ThirdPartyProvider, model: &str) -> String {
     format!("{}:{}", provider.as_str(), model.trim())
 }
 
@@ -156,14 +162,19 @@ pub struct GeminiConfig {
 
 /// Match the native Argon model and versioned variants, not similarly named families.
 pub(crate) fn is_gemini_argon_model(model: &str) -> bool {
-    let model = model.trim().to_ascii_lowercase();
-    model == "gemini-4-argon"
-        || model.strip_prefix("gemini-4-argon-").is_some_and(|suffix| {
-            !suffix.is_empty()
-                && suffix
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        })
+    const PREFIX: &str = "gemini-4-argon-";
+    let model = model.trim();
+    model.eq_ignore_ascii_case("gemini-4-argon")
+        || (model
+            .get(..PREFIX.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+            && {
+                let suffix = &model[PREFIX.len()..];
+                !suffix.is_empty()
+                    && suffix
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
 }
 
 impl GeminiConfig {
@@ -430,37 +441,15 @@ fn env_string(name: &str, default: &str) -> String {
     env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
-fn env_f32(name: &str, default: f32) -> f32 {
-    env_parsed(name, default)
-}
-
-fn env_i32(name: &str, default: i32) -> i32 {
-    env_parsed(name, default)
-}
-
-fn env_positive_i32(name: &str, default: i32) -> i32 {
-    let value = env_i32(name, default);
-    if value <= 0 {
+fn env_positive<T>(name: &str, default: T) -> T
+where
+    T: std::str::FromStr + PartialOrd + Default + std::fmt::Display + Copy,
+{
+    let value = env_parsed(name, default);
+    if value <= T::default() {
         warn!(
             env = name,
-            value, "value must be positive, using the default"
-        );
-        default
-    } else {
-        value
-    }
-}
-
-fn env_u32(name: &str, default: u32) -> u32 {
-    env_parsed(name, default)
-}
-
-fn env_positive_u32(name: &str, default: u32) -> u32 {
-    let value = env_u32(name, default);
-    if value == 0 {
-        warn!(
-            env = name,
-            value, "value must be positive, using the default"
+            %value, "value must be positive, using the default"
         );
         default
     } else {
@@ -482,29 +471,8 @@ fn env_optional_positive_u32(name: &str) -> Option<u32> {
         .and_then(|value| parse_optional_positive_u32(&value))
 }
 
-fn env_u64(name: &str, default: u64) -> u64 {
-    env_parsed(name, default)
-}
-
-fn env_positive_u64(name: &str, default: u64) -> u64 {
-    let value = env_u64(name, default);
-    if value == 0 {
-        warn!(
-            env = name,
-            value, "value must be positive, using the default"
-        );
-        default
-    } else {
-        value
-    }
-}
-
 fn env_timeout_secs(name: &str, default: u64) -> u64 {
-    env_u64(name, default).max(1)
-}
-
-fn env_usize(name: &str, default: usize) -> usize {
-    env_parsed(name, default)
+    env_parsed(name, default).max(1)
 }
 
 fn env_csv_lowercase(name: &str, default: &str) -> Vec<String> {
@@ -569,16 +537,25 @@ fn validate_twitter_fetch_limits(
     Ok(())
 }
 
-fn validate_https_base(name: &str, value: String) -> Result<String> {
-    crate::utils::http::parse_https_endpoint(name, &value)
+fn validate_https_base(name: &str, value: &str) -> Result<String> {
+    crate::utils::http::parse_https_endpoint(name, value)
         .map(|url| url.as_str().trim_end_matches('/').to_string())
+}
+
+fn env_optional_https_base(name: &str) -> Result<String> {
+    let raw = env_string(name, "");
+    if raw.trim().is_empty() {
+        Ok(String::new())
+    } else {
+        validate_https_base(name, &raw)
+    }
 }
 
 /// Validate `value` as an absolute HTTPS URL via [`validate_https_base`], or,
 /// failing that, as a plain `http` URL whose host is loopback (`localhost`,
 /// `127.0.0.1`, or `::1`) — the common local Ollama setup.
-fn validate_http_base_allowing_loopback(name: &str, value: String) -> Result<String> {
-    let https_err = match validate_https_base(name, value.clone()) {
+fn validate_http_base_allowing_loopback(name: &str, value: &str) -> Result<String> {
+    let https_err = match validate_https_base(name, value) {
         Ok(validated) => return Ok(validated),
         Err(err) => err,
     };
@@ -630,52 +607,21 @@ fn normalize_gemini_safety_settings(value: String) -> String {
 }
 
 fn resolve_third_party_models_path() -> PathBuf {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let default_path = PathBuf::from("third_party_models.json");
     if let Ok(env_value) = env::var("THIRD_PARTY_MODELS_CONFIG_PATH") {
         let env_path = PathBuf::from(env_value);
-        if env_path.is_absolute() {
-            candidates.push(env_path);
+        let configured = if env_path.is_absolute() {
+            env_path
         } else {
-            candidates.push(
-                env::current_dir()
-                    .unwrap_or_else(|_| PathBuf::from("."))
-                    .join(env_path),
-            );
+            env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(env_path)
+        };
+        if configured.exists() || !default_path.exists() {
+            return configured;
         }
     }
-    candidates.push(PathBuf::from("third_party_models.json"));
-
-    for candidate in &candidates {
-        if candidate.exists() {
-            return candidate.to_path_buf();
-        }
-    }
-
-    candidates
-        .first()
-        .cloned()
-        .unwrap_or_else(|| PathBuf::from("third_party_models.json"))
-}
-
-fn build_third_party_model_config(
-    provider: ThirdPartyProvider,
-    name: &str,
-    model: &str,
-    image: bool,
-    video: bool,
-    audio: bool,
-    tools: bool,
-) -> ThirdPartyModelConfig {
-    ThirdPartyModelConfig {
-        id: qualify_third_party_model_id(provider, model),
-        provider,
-        name: name.to_string(),
-        model: model.to_string(),
-        image,
-        video,
-        audio,
-        tools,
-    }
+    default_path
 }
 
 fn parse_third_party_models_from_str(raw: &str) -> Vec<ThirdPartyModelConfig> {
@@ -694,86 +640,56 @@ fn parse_third_party_models_from_str(raw: &str) -> Vec<ThirdPartyModelConfig> {
         if name.is_empty() || model.is_empty() {
             continue;
         }
-        models.push(build_third_party_model_config(
-            entry.provider,
-            name,
-            model,
-            entry.image.unwrap_or(false),
-            entry.video.unwrap_or(false),
-            entry.audio.unwrap_or(false),
-            entry.tools.unwrap_or(true),
-        ));
-    }
-    models
-}
-
-fn load_third_party_models_from_path(path: &Path) -> Vec<ThirdPartyModelConfig> {
-    if !path.exists() {
-        info!("Third-party model config not found at {}", path.display());
-        return Vec::new();
-    }
-
-    let raw = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(err) => {
-            info!(
-                "Failed to read third-party model config at {}: {}",
-                path.display(),
-                err
-            );
-            return Vec::new();
-        }
-    };
-
-    let models = parse_third_party_models_from_str(&raw);
-    if models.is_empty() && !raw.trim().is_empty() {
-        info!("Parsed zero third-party models from {}", path.display());
+        models.push(ThirdPartyModelConfig {
+            id: qualify_third_party_model_id(entry.provider, model),
+            provider: entry.provider,
+            name: name.to_string(),
+            model: model.to_string(),
+            image: entry.image.unwrap_or(false),
+            video: entry.video.unwrap_or(false),
+            audio: entry.audio.unwrap_or(false),
+            tools: entry.tools.unwrap_or(true),
+        });
     }
     models
 }
 
 fn load_third_party_models(path: &Path) -> Vec<ThirdPartyModelConfig> {
-    let models = load_third_party_models_from_path(path);
-    if !models.is_empty() {
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                info!("Third-party model config not found at {}", path.display());
+            } else {
+                info!(
+                    "Failed to read third-party model config at {}: {}",
+                    path.display(),
+                    err
+                );
+            }
+            return Vec::new();
+        }
+    };
+
+    let models = parse_third_party_models_from_str(&raw);
+    if models.is_empty() {
+        info!("No third-party models configured in {}", path.display());
+    } else {
         info!(
             "Loaded {} third-party model(s) from {}",
             models.len(),
             path.display()
         );
-    } else {
-        info!("No third-party models configured in {}", path.display());
     }
     models
 }
 
-fn resolve_default_text_model_value(default_text_model: Option<&str>) -> String {
-    default_text_model
-        .and_then(|value| {
-            let trimmed = value.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
-        .unwrap_or_else(|| "gemini".to_string())
-}
-
-fn resolve_default_quick_text_model_value(
-    default_quick_text_model: Option<&str>,
-    default_text_model: &str,
-) -> String {
-    default_quick_text_model
-        .and_then(|value| {
-            let trimmed = value.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
-        .unwrap_or_else(|| default_text_model.to_string())
-}
-
-fn resolve_quick_reasoning_effort_value(value: Option<&str>) -> String {
+fn resolve_non_empty(value: Option<&str>, default: &str) -> String {
     value
-        .and_then(|value| {
-            let trimmed = value.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
-        })
-        .unwrap_or_else(|| "low".to_string())
+        .map(str::trim)
+        .filter(|trimmed| !trimmed.is_empty())
+        .unwrap_or(default)
+        .to_string()
 }
 
 fn load_telegram() -> Result<TelegramConfig> {
@@ -792,8 +708,8 @@ fn load_telegram() -> Result<TelegramConfig> {
         bot_token,
         publish_bot_commands: env_bool("PUBLISH_BOT_COMMANDS", false),
         enable_bot_to_bot_auto_q: env_bool("ENABLE_BOT_TO_BOT_AUTO_Q", false),
-        max_length: env_usize("TELEGRAM_MAX_LENGTH", 4000),
-        media_group_max_items: env_usize("MEDIA_GROUP_MAX_ITEMS", 256).max(1),
+        max_length: env_parsed("TELEGRAM_MAX_LENGTH", 4000_usize),
+        media_group_max_items: env_parsed("MEDIA_GROUP_MAX_ITEMS", 256_usize).max(1),
         support_message: env_string(
             "SUPPORT_MESSAGE",
             "Thanks for supporting the bot! Tap the button below to open the support page.",
@@ -817,17 +733,17 @@ fn load_access() -> AccessConfig {
     AccessConfig {
         whitelist_file_path: env_string("WHITELIST_FILE_PATH", "allowed_chat.txt"),
         access_controlled_commands,
-        rate_limit_seconds: env_u64("RATE_LIMIT_SECONDS", 15),
+        rate_limit_seconds: env_parsed("RATE_LIMIT_SECONDS", 15_u64),
     }
 }
 
 fn load_db() -> DbConfig {
     DbConfig {
         url: env_string("DATABASE_URL", "sqlite://bot.db"),
-        max_connections: env_u32("DB_MAX_CONNECTIONS", 5).max(1),
-        queue_capacity: env_usize("DB_QUEUE_CAPACITY", 2048).max(1),
-        write_batch_size: env_usize("DB_WRITE_BATCH_SIZE", 32).max(1),
-        write_flush_ms: env_u64("DB_WRITE_FLUSH_MS", 25),
+        max_connections: env_parsed("DB_MAX_CONNECTIONS", 5_u32).max(1),
+        queue_capacity: env_parsed("DB_QUEUE_CAPACITY", 2048_usize).max(1),
+        write_batch_size: env_parsed("DB_WRITE_BATCH_SIZE", 32_usize).max(1),
+        write_flush_ms: env_parsed("DB_WRITE_FLUSH_MS", 25_u64),
     }
 }
 
@@ -841,75 +757,51 @@ fn load_gemini() -> GeminiConfig {
         image_model: env_string("GEMINI_IMAGE_MODEL", "gemini-3-pro-image-preview"),
         music_model: env_string("GEMINI_MUSIC_MODEL", "lyria-3-pro-preview"),
         video_model: env_string("GEMINI_VIDEO_MODEL", "gemini-omni-1.2-flash"),
-        temperature: env_f32("GEMINI_TEMPERATURE", 0.7),
-        top_k: env_i32("GEMINI_TOP_K", 40),
-        top_p: env_f32("GEMINI_TOP_P", 0.95),
-        max_output_tokens: env_positive_i32("GEMINI_MAX_OUTPUT_TOKENS", 32768),
+        temperature: env_parsed("GEMINI_TEMPERATURE", 0.7_f32),
+        top_k: env_parsed("GEMINI_TOP_K", 40_i32),
+        top_p: env_parsed("GEMINI_TOP_P", 0.95_f32),
+        max_output_tokens: env_positive("GEMINI_MAX_OUTPUT_TOKENS", 32768_i32),
         thinking_level: env_string("GEMINI_THINKING_LEVEL", "medium"),
         safety_settings: normalize_gemini_safety_settings(env_string(
             "GEMINI_SAFETY_SETTINGS",
             "permissive",
         )),
         request_timeout_secs: env_timeout_secs("GEMINI_REQUEST_TIMEOUT_SECS", 90),
-        argon_request_timeout_secs: env_positive_u64("GEMINI_ARGON_REQUEST_TIMEOUT_SECS", 1200),
-        argon_max_wall_clock_secs: env_positive_u64("GEMINI_ARGON_MAX_WALL_CLOCK_SECS", 1800),
+        argon_request_timeout_secs: env_positive("GEMINI_ARGON_REQUEST_TIMEOUT_SECS", 1200_u64),
+        argon_max_wall_clock_secs: env_positive("GEMINI_ARGON_MAX_WALL_CLOCK_SECS", 1800_u64),
         image_request_timeout_secs: env_timeout_secs("GEMINI_IMAGE_REQUEST_TIMEOUT_SECS", 300),
-        upload_fanout: env_usize("GEMINI_UPLOAD_FANOUT", 3).max(1),
+        upload_fanout: env_parsed("GEMINI_UPLOAD_FANOUT", 3_usize).max(1),
     }
 }
 
-fn load_openrouter() -> Result<ProviderConfig> {
-    let base_url = validate_https_base(
-        "OPENROUTER_BASE_URL",
-        env_string("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-    )?;
+fn load_openai_compat_provider(
+    prefix: &str,
+    default_url: &str,
+    allow_loopback: bool,
+    default_top_k: Option<i32>,
+) -> Result<ProviderConfig> {
+    let base_key = format!("{prefix}_BASE_URL");
+    let raw_url = env_string(&base_key, default_url);
+    let base_url = if allow_loopback {
+        validate_http_base_allowing_loopback(&base_key, &raw_url)?
+    } else {
+        validate_https_base(&base_key, &raw_url)?
+    };
     Ok(ProviderConfig {
-        enabled: env_bool("ENABLE_OPENROUTER", true),
-        api_key: env_string("OPENROUTER_API_KEY", ""),
+        enabled: env_bool(&format!("ENABLE_{prefix}"), true),
+        api_key: env_string(&format!("{prefix}_API_KEY"), ""),
         base_url,
-        temperature: env_f32("OPENROUTER_TEMPERATURE", 0.7),
-        top_k: Some(env_i32("OPENROUTER_TOP_K", 40)),
-        top_p: env_f32("OPENROUTER_TOP_P", 0.95),
-        request_timeout_secs: env_timeout_secs("OPENROUTER_REQUEST_TIMEOUT_SECS", 60),
-    })
-}
-
-fn load_nvidia() -> Result<ProviderConfig> {
-    let base_url = validate_https_base(
-        "NVIDIA_BASE_URL",
-        env_string("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
-    )?;
-    Ok(ProviderConfig {
-        enabled: env_bool("ENABLE_NVIDIA", true),
-        api_key: env_string("NVIDIA_API_KEY", ""),
-        base_url,
-        temperature: env_f32("NVIDIA_TEMPERATURE", 0.7),
-        top_k: None,
-        top_p: env_f32("NVIDIA_TOP_P", 0.95),
-        request_timeout_secs: env_timeout_secs("NVIDIA_REQUEST_TIMEOUT_SECS", 60),
-    })
-}
-
-fn load_ollama() -> Result<ProviderConfig> {
-    let base_url = validate_http_base_allowing_loopback(
-        "OLLAMA_BASE_URL",
-        env_string("OLLAMA_BASE_URL", "https://ollama.com/v1"),
-    )?;
-    Ok(ProviderConfig {
-        enabled: env_bool("ENABLE_OLLAMA", true),
-        api_key: env_string("OLLAMA_API_KEY", ""),
-        base_url,
-        temperature: env_f32("OLLAMA_TEMPERATURE", 0.7),
-        top_k: None,
-        top_p: env_f32("OLLAMA_TOP_P", 0.95),
-        request_timeout_secs: env_timeout_secs("OLLAMA_REQUEST_TIMEOUT_SECS", 60),
+        temperature: env_parsed(&format!("{prefix}_TEMPERATURE"), 0.7_f32),
+        top_k: default_top_k.map(|d| env_parsed(&format!("{prefix}_TOP_K"), d)),
+        top_p: env_parsed(&format!("{prefix}_TOP_P"), 0.95_f32),
+        request_timeout_secs: env_timeout_secs(&format!("{prefix}_REQUEST_TIMEOUT_SECS"), 60),
     })
 }
 
 fn load_openai() -> Result<OpenAiConfig> {
     let base_url = validate_https_base(
         "OPENAI_BASE_URL",
-        env_string("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+        &env_string("OPENAI_BASE_URL", "https://api.openai.com/v1"),
     )?;
     Ok(OpenAiConfig {
         enabled: env_bool("ENABLE_OPENAI", false),
@@ -922,7 +814,7 @@ fn load_openai() -> Result<OpenAiConfig> {
 fn load_codex() -> Result<CodexConfig> {
     let base_url = validate_https_base(
         "OPENAI_CODEX_BASE_URL",
-        env_string(
+        &env_string(
             "OPENAI_CODEX_BASE_URL",
             "https://chatgpt.com/backend-api/codex",
         ),
@@ -957,12 +849,7 @@ fn load_codex() -> Result<CodexConfig> {
 fn load_img2() -> Result<Img2Config> {
     // No personal default: img2 is opt-in, and any non-empty value must
     // pass the same https validation as every other provider endpoint.
-    let base_url_raw = env_string("IMG2_BASE_URL", "");
-    let base_url = if base_url_raw.trim().is_empty() {
-        String::new()
-    } else {
-        validate_https_base("IMG2_BASE_URL", base_url_raw)?
-    };
+    let base_url = env_optional_https_base("IMG2_BASE_URL")?;
     Ok(Img2Config {
         enabled: env_bool("ENABLE_IMG2", false),
         base_url,
@@ -979,21 +866,16 @@ fn load_img2() -> Result<Img2Config> {
 
 fn load_vid2() -> Result<Vid2Config> {
     let enabled = env_bool("ENABLE_VID2", false);
-    let base_url_raw = env_string("VID2_BASE_URL", "");
-    let base_url = if base_url_raw.trim().is_empty() {
-        String::new()
-    } else {
-        validate_https_base("VID2_BASE_URL", base_url_raw)?
-    };
+    let base_url = env_optional_https_base("VID2_BASE_URL")?;
     Ok(Vid2Config {
         enabled,
         base_url,
         api_key: env_string("VID2_API_KEY", ""),
-        width: env_positive_u32("VID2_WIDTH", 1344),
-        height: env_positive_u32("VID2_HEIGHT", 768),
-        request_timeout_secs: env_positive_u64("VID2_REQUEST_TIMEOUT_SECS", 120),
-        generation_timeout_secs: env_positive_u64("VID2_GENERATION_TIMEOUT_SECS", 1800),
-        poll_interval_secs: env_positive_u64("VID2_POLL_INTERVAL_SECS", 5),
+        width: env_positive("VID2_WIDTH", 1344_u32),
+        height: env_positive("VID2_HEIGHT", 768_u32),
+        request_timeout_secs: env_positive("VID2_REQUEST_TIMEOUT_SECS", 120_u64),
+        generation_timeout_secs: env_positive("VID2_GENERATION_TIMEOUT_SECS", 1800_u64),
+        poll_interval_secs: env_positive("VID2_POLL_INTERVAL_SECS", 5_u64),
         media_dir: env_string("VID2_MEDIA_DIR", "data/media/vid2"),
     })
 }
@@ -1005,11 +887,11 @@ fn load_twitter() -> Result<TwitterConfig> {
     ))?;
     let fxtwitter_api_base = validate_https_base(
         "FXTWITTER_API_BASE",
-        env_string("FXTWITTER_API_BASE", "https://api.fxtwitter.com"),
+        &env_string("FXTWITTER_API_BASE", "https://api.fxtwitter.com"),
     )?;
     let vxtwitter_api_base = validate_https_base(
         "VXTWITTER_API_BASE",
-        env_string("VXTWITTER_API_BASE", "https://api.vxtwitter.com"),
+        &env_string("VXTWITTER_API_BASE", "https://api.vxtwitter.com"),
     )?;
     Ok(TwitterConfig {
         fetch_providers,
@@ -1017,33 +899,33 @@ fn load_twitter() -> Result<TwitterConfig> {
         vxtwitter_api_base,
         fetch_total_timeout_secs: env_timeout_secs("TWITTER_FETCH_TOTAL_TIMEOUT_SECS", 20),
         provider_timeout_secs: env_timeout_secs("TWITTER_PROVIDER_TIMEOUT_SECS", 8),
-        response_max_bytes: env_usize("TWITTER_RESPONSE_MAX_BYTES", 2_097_152),
+        response_max_bytes: env_parsed("TWITTER_RESPONSE_MAX_BYTES", 2_097_152_usize),
     })
 }
 
 fn load_external_media() -> ExternalMediaConfig {
     ExternalMediaConfig {
-        max_bytes: env_usize("EXTERNAL_MEDIA_MAX_BYTES", 20_971_520),
-        total_max_bytes: env_usize("EXTERNAL_MEDIA_TOTAL_MAX_BYTES", 52_428_800),
-        enrich_fanout: env_usize("EXTERNAL_ENRICH_FANOUT", 4).max(1),
+        max_bytes: env_parsed("EXTERNAL_MEDIA_MAX_BYTES", 20_971_520_usize),
+        total_max_bytes: env_parsed("EXTERNAL_MEDIA_TOTAL_MAX_BYTES", 52_428_800_usize),
+        enrich_fanout: env_parsed("EXTERNAL_ENRICH_FANOUT", 4_usize).max(1),
     }
 }
 
 fn load_search() -> Result<SearchConfig> {
     let brave_endpoint = validate_https_base(
         "BRAVE_SEARCH_ENDPOINT",
-        env_string(
+        &env_string(
             "BRAVE_SEARCH_ENDPOINT",
             "https://api.search.brave.com/res/v1/web/search",
         ),
     )?;
     let exa_endpoint = validate_https_base(
         "EXA_SEARCH_ENDPOINT",
-        env_string("EXA_SEARCH_ENDPOINT", "https://api.exa.ai/search"),
+        &env_string("EXA_SEARCH_ENDPOINT", "https://api.exa.ai/search"),
     )?;
     let jina_endpoint = validate_https_base(
         "JINA_SEARCH_ENDPOINT",
-        env_string("JINA_SEARCH_ENDPOINT", "https://s.jina.ai/search"),
+        &env_string("JINA_SEARCH_ENDPOINT", "https://s.jina.ai/search"),
     )?;
     let mut providers = env_csv_lowercase("WEB_SEARCH_PROVIDERS", "brave,exa,jina");
     if providers.is_empty() {
@@ -1058,15 +940,15 @@ fn load_search() -> Result<SearchConfig> {
         exa_api_key: env_string("EXA_API_KEY", ""),
         exa_endpoint,
         jina_endpoint,
-        cache_ttl_seconds: env_u64("WEB_SEARCH_CACHE_TTL_SECONDS", 900),
-        cache_max_entries: env_usize("WEB_SEARCH_CACHE_MAX_ENTRIES", 256),
+        cache_ttl_seconds: env_parsed("WEB_SEARCH_CACHE_TTL_SECONDS", 900_u64),
+        cache_max_entries: env_parsed("WEB_SEARCH_CACHE_MAX_ENTRIES", 256_usize),
     })
 }
 
 fn load_jina() -> Result<JinaConfig> {
     let reader_endpoint = validate_https_base(
         "JINA_READER_ENDPOINT",
-        env_string("JINA_READER_ENDPOINT", "https://r.jina.ai/"),
+        &env_string("JINA_READER_ENDPOINT", "https://r.jina.ai/"),
     )?;
     Ok(JinaConfig {
         enable_mcp: env_bool("ENABLE_JINA_MCP", false),
@@ -1094,13 +976,13 @@ fn load_models() -> ModelDefaults {
     let third_party_models = load_third_party_models(&third_party_models_config_path);
 
     let default_text_model =
-        resolve_default_text_model_value(env::var("DEFAULT_TEXT_MODEL").ok().as_deref());
-    let default_quick_text_model = resolve_default_quick_text_model_value(
+        resolve_non_empty(env::var("DEFAULT_TEXT_MODEL").ok().as_deref(), "gemini");
+    let default_quick_text_model = resolve_non_empty(
         env::var("DEFAULT_QUICK_TEXT_MODEL").ok().as_deref(),
         &default_text_model,
     );
     let quick_reasoning_effort =
-        resolve_quick_reasoning_effort_value(env::var("QUICK_REASONING_EFFORT").ok().as_deref());
+        resolve_non_empty(env::var("QUICK_REASONING_EFFORT").ok().as_deref(), "low").to_lowercase();
 
     ModelDefaults {
         default_text_model,
@@ -1127,11 +1009,11 @@ fn load_limits() -> RuntimeLimits {
         })
         .collect();
     RuntimeLimits {
-        heavy_command_max_concurrency: env_usize("HEAVY_COMMAND_MAX_CONCURRENCY", 5).max(1),
-        model_selection_timeout: env_u64("MODEL_SELECTION_TIMEOUT", 30),
-        max_tool_context_items: env_usize("MAX_TOOL_CONTEXT_ITEMS", 10).max(1),
-        user_history_message_count: env_u64("USER_HISTORY_MESSAGE_COUNT", 200) as i64,
-        q_reply_chain_max_messages: env_usize("Q_REPLY_CHAIN_MAX_MESSAGES", 10).max(1),
+        heavy_command_max_concurrency: env_parsed("HEAVY_COMMAND_MAX_CONCURRENCY", 5_usize).max(1),
+        model_selection_timeout: env_parsed("MODEL_SELECTION_TIMEOUT", 30_u64),
+        max_tool_context_items: env_parsed("MAX_TOOL_CONTEXT_ITEMS", 10_usize).max(1),
+        user_history_message_count: env_parsed("USER_HISTORY_MESSAGE_COUNT", 200_u64) as i64,
+        q_reply_chain_max_messages: env_parsed("Q_REPLY_CHAIN_MAX_MESSAGES", 10_usize).max(1),
         q_skip_reply_link_enrichment_ids,
     }
 }
@@ -1140,20 +1022,24 @@ fn load_agents() -> AgentConfig {
     AgentConfig {
         step_model: env_string("AGENT_STEP_MODEL", ""),
         step_reasoning: env_string("AGENT_STEP_REASONING", "low"),
-        max_wall_clock_secs: env_u64("AGENT_MAX_WALL_CLOCK_SECS", 480).max(30),
+        max_wall_clock_secs: env_parsed("AGENT_MAX_WALL_CLOCK_SECS", 480_u64).max(30),
         enable_agentic_factcheck: env_bool("ENABLE_AGENTIC_FACTCHECK", true),
         enable_agentic_qc: env_bool("ENABLE_AGENTIC_QC", true),
         enable_qc_topic_discovery: env_bool("ENABLE_QC_TOPIC_DISCOVERY", true),
         enable_tldr_infographic: env_bool("ENABLE_TLDR_INFOGRAPHIC", false),
-        tldr_map_reduce_threshold: env_usize("TLDR_MAP_REDUCE_THRESHOLD", 150).max(1),
-        tldr_chunk_size: env_usize("TLDR_CHUNK_SIZE", 100).max(20),
-        tldr_max_messages: env_usize("TLDR_MAX_MESSAGES", 2000).max(100),
-        factcheck_max_claims: env_usize("FACTCHECK_MAX_CLAIMS", 5).clamp(1, 8),
-        factcheck_searches_per_claim: env_usize("FACTCHECK_SEARCHES_PER_CLAIM", 2).clamp(1, 3),
-        factcheck_claim_concurrency: env_usize("FACTCHECK_CLAIM_CONCURRENCY", 2).clamp(1, 4),
-        qc_analytics_max_total_calls: env_usize("QC_ANALYTICS_MAX_TOTAL_CALLS", 12).clamp(4, 24),
-        qc_analytics_max_query_calls: env_usize("QC_ANALYTICS_MAX_QUERY_CALLS", 10).clamp(2, 20),
-        qc_analytics_query_timeout_secs: env_u64("QC_ANALYTICS_QUERY_TIMEOUT_SECS", 2).clamp(1, 15),
+        tldr_map_reduce_threshold: env_parsed("TLDR_MAP_REDUCE_THRESHOLD", 150_usize).max(1),
+        tldr_chunk_size: env_parsed("TLDR_CHUNK_SIZE", 100_usize).max(20),
+        tldr_max_messages: env_parsed("TLDR_MAX_MESSAGES", 2000_usize).max(100),
+        factcheck_max_claims: env_parsed("FACTCHECK_MAX_CLAIMS", 5_usize).clamp(1, 8),
+        factcheck_searches_per_claim: env_parsed("FACTCHECK_SEARCHES_PER_CLAIM", 2_usize)
+            .clamp(1, 3),
+        factcheck_claim_concurrency: env_parsed("FACTCHECK_CLAIM_CONCURRENCY", 2_usize).clamp(1, 4),
+        qc_analytics_max_total_calls: env_parsed("QC_ANALYTICS_MAX_TOTAL_CALLS", 12_usize)
+            .clamp(4, 24),
+        qc_analytics_max_query_calls: env_parsed("QC_ANALYTICS_MAX_QUERY_CALLS", 10_usize)
+            .clamp(2, 20),
+        qc_analytics_query_timeout_secs: env_parsed("QC_ANALYTICS_QUERY_TIMEOUT_SECS", 2_u64)
+            .clamp(1, 15),
     }
 }
 
@@ -1163,9 +1049,19 @@ impl Config {
         let access = load_access();
         let db = load_db();
         let gemini = load_gemini();
-        let openrouter = load_openrouter()?;
-        let nvidia = load_nvidia()?;
-        let ollama = load_ollama()?;
+        let openrouter = load_openai_compat_provider(
+            "OPENROUTER",
+            "https://openrouter.ai/api/v1",
+            false,
+            Some(40),
+        )?;
+        let nvidia = load_openai_compat_provider(
+            "NVIDIA",
+            "https://integrate.api.nvidia.com/v1",
+            false,
+            None,
+        )?;
+        let ollama = load_openai_compat_provider("OLLAMA", "https://ollama.com/v1", true, None)?;
         let openai = load_openai()?;
         let codex = load_codex()?;
         let img2 = load_img2()?;
@@ -1271,7 +1167,7 @@ impl Config {
     }
 }
 
-pub(crate) fn gemini_api_available_from(enable_gemini: bool, api_key: &str) -> bool {
+fn gemini_api_available_from(enable_gemini: bool, api_key: &str) -> bool {
     enable_gemini && !api_key.trim().is_empty()
 }
 
@@ -1409,37 +1305,12 @@ mod tests {
         EnvVarGuard(name)
     }
 
-    fn resolve_exact_model_identifier(value: &str, models: &[ThirdPartyModelConfig]) -> String {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            return String::new();
-        }
-
-        if trimmed.eq_ignore_ascii_case("gemini") {
-            return "gemini".to_string();
-        }
-
-        if let Some((provider, model)) = parse_third_party_model_id(trimmed) {
-            return qualify_third_party_model_id(provider, model);
-        }
-
-        let exact_matches = models
-            .iter()
-            .filter(|config_entry| config_entry.model == trimmed)
-            .collect::<Vec<_>>();
-        if exact_matches.len() == 1 {
-            return exact_matches[0].id.clone();
-        }
-
-        trimmed.to_string()
-    }
-
     #[test]
-    fn env_f32_warns_once_and_returns_default_on_unparsable_value() {
+    fn env_parsed_warns_once_and_returns_default_on_unparsable_value() {
         let _lock = lock_env_and_force_config();
         let _env = set_env_var_for_test("GEMINI_TEMPERATURE", "warm");
         let events = crate::utils::log_capture::capture_json_events(|| {
-            assert_eq!(env_f32("GEMINI_TEMPERATURE", 0.7), 0.7);
+            assert_eq!(env_parsed("GEMINI_TEMPERATURE", 0.7_f32), 0.7);
         });
 
         assert_eq!(events.len(), 1, "{events:?}");
@@ -1451,39 +1322,39 @@ mod tests {
     #[test]
     fn default_text_model_uses_configured_value_when_present() {
         assert_eq!(
-            resolve_default_text_model_value(Some("openai-codex")),
+            resolve_non_empty(Some("openai-codex"), "gemini"),
             "openai-codex"
         );
     }
 
     #[test]
     fn default_text_model_defaults_to_gemini_when_unset_or_blank() {
-        assert_eq!(resolve_default_text_model_value(None), "gemini");
-        assert_eq!(resolve_default_text_model_value(Some("   ")), "gemini");
+        assert_eq!(resolve_non_empty(None, "gemini"), "gemini");
+        assert_eq!(resolve_non_empty(Some("   "), "gemini"), "gemini");
     }
 
     #[test]
     fn default_quick_text_model_inherits_resolved_default_text_model_when_unset_or_blank() {
         assert_eq!(
-            resolve_default_quick_text_model_value(None, "openai-codex:selected"),
+            resolve_non_empty(None, "openai-codex:selected"),
             "openai-codex:selected"
         );
         assert_eq!(
-            resolve_default_quick_text_model_value(Some("   "), "openrouter:fast/model"),
+            resolve_non_empty(Some("   "), "openrouter:fast/model"),
             "openrouter:fast/model"
         );
         assert_eq!(
-            resolve_default_quick_text_model_value(Some(" nvidia:quick/model "), "gemini"),
+            resolve_non_empty(Some(" nvidia:quick/model "), "gemini"),
             "nvidia:quick/model"
         );
     }
 
     #[test]
     fn quick_reasoning_effort_defaults_to_low_when_unset_or_blank() {
-        assert_eq!(resolve_quick_reasoning_effort_value(None), "low");
-        assert_eq!(resolve_quick_reasoning_effort_value(Some("  ")), "low");
+        assert_eq!(resolve_non_empty(None, "low").to_lowercase(), "low");
+        assert_eq!(resolve_non_empty(Some("  "), "low").to_lowercase(), "low");
         assert_eq!(
-            resolve_quick_reasoning_effort_value(Some(" medium ")),
+            resolve_non_empty(Some(" medium "), "low").to_lowercase(),
             "medium"
         );
     }
@@ -1585,44 +1456,6 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert!(model_map.contains_key("openrouter:shared/model"));
         assert!(model_map.contains_key("nvidia:shared/model"));
-        assert_eq!(
-            resolve_exact_model_identifier("shared/model", &models),
-            "shared/model"
-        );
-    }
-
-    #[test]
-    fn resolve_exact_model_identifier_returns_provider_qualified_id_for_unique_raw_match() {
-        let models = vec![
-            build_third_party_model_config(
-                ThirdPartyProvider::OpenRouter,
-                "Llama 4",
-                "meta-llama/llama-4",
-                true,
-                false,
-                false,
-                true,
-            ),
-            build_third_party_model_config(
-                ThirdPartyProvider::Nvidia,
-                "Nemotron Super 49B",
-                "nvidia/llama-3.3-nemotron-super-49b-v1.5",
-                false,
-                false,
-                false,
-                true,
-            ),
-        ];
-
-        let exact = resolve_exact_model_identifier("meta-llama/llama-4", &models);
-        assert_eq!(exact, "openrouter:meta-llama/llama-4");
-
-        let unique_raw =
-            resolve_exact_model_identifier("nvidia/llama-3.3-nemotron-super-49b-v1.5", &models);
-        assert_eq!(
-            unique_raw,
-            "nvidia:nvidia/llama-3.3-nemotron-super-49b-v1.5"
-        );
     }
 
     #[test]
@@ -1669,7 +1502,7 @@ mod tests {
             "https://r.jina.ai/",
             "https://api.example.com:8443/v1",
         ] {
-            assert!(validate_https_base("TEST_ENDPOINT", value.into()).is_ok());
+            assert!(validate_https_base("TEST_ENDPOINT", value).is_ok());
         }
         for value in [
             "http://api.fxtwitter.com",
@@ -1677,7 +1510,7 @@ mod tests {
             "https://api.fxtwitter.com?debug=1",
             "https://api.fxtwitter.com/#fragment",
         ] {
-            assert!(validate_https_base("TEST_ENDPOINT", value.into()).is_err());
+            assert!(validate_https_base("TEST_ENDPOINT", value).is_err());
         }
     }
 
@@ -1685,7 +1518,7 @@ mod tests {
     fn loopback_http_base_accepts_https_and_loopback_http_but_rejects_other_http_hosts() {
         // A valid https URL still goes through the same rules as validate_https_base.
         assert_eq!(
-            validate_http_base_allowing_loopback("OLLAMA_BASE_URL", "https://ollama.com/v1".into())
+            validate_http_base_allowing_loopback("OLLAMA_BASE_URL", "https://ollama.com/v1")
                 .unwrap(),
             "https://ollama.com/v1"
         );
@@ -1696,7 +1529,7 @@ mod tests {
             "http://[::1]:11434/v1",
         ] {
             assert_eq!(
-                validate_http_base_allowing_loopback("OLLAMA_BASE_URL", value.into()).unwrap(),
+                validate_http_base_allowing_loopback("OLLAMA_BASE_URL", value).unwrap(),
                 value
             );
         }
@@ -1707,7 +1540,7 @@ mod tests {
             "http://localhost:11434/v1?debug=1",
             "http://localhost:11434/v1#fragment",
         ] {
-            assert!(validate_http_base_allowing_loopback("OLLAMA_BASE_URL", value.into()).is_err());
+            assert!(validate_http_base_allowing_loopback("OLLAMA_BASE_URL", value).is_err());
         }
     }
 

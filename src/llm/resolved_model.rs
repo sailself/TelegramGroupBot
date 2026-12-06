@@ -358,9 +358,7 @@ impl ResolvedTextModel {
         &'a self,
         options: crate::llm::ThirdPartyCallOptions<'a>,
     ) -> crate::llm::ThirdPartyCallOptions<'a> {
-        options
-            .with_explicit_codex_model(self.explicit_codex())
-            .with_pinned_codex_metadata()
+        options.with_explicit_codex_model(self.explicit_codex())
     }
     pub fn result_label(&self, gemini_model: Option<&str>) -> String {
         match self {

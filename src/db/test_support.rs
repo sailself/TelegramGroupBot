@@ -47,7 +47,7 @@ pub(crate) async fn wait_for_search_ready(db: &Database) {
 }
 
 pub(crate) async fn wait_for_message_row(db: &Database, chat_id: i64, message_id: i64) {
-    db.flush_for_test()
+    db.flush_pending_writes()
         .await
         .expect("writer should flush queued rows");
     let count: i64 =

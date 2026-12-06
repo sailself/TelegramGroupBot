@@ -1,6 +1,7 @@
 //! Long polling that preserves rich messages until teloxide supports them.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,14 +22,37 @@ use tracing::warn;
 
 use super::rich_message::RichUpdate;
 
+#[derive(Default)]
+struct RichUpdatesInner {
+    count: AtomicUsize,
+    entries: Mutex<HashMap<UpdateId, RichUpdate>>,
+}
+
 /// Rich file references travel only as far as the dispatcher worker for this
 /// update. Telegram includes the direct reply again on each new command.
 #[derive(Clone, Default)]
-pub(crate) struct RichUpdates(Arc<Mutex<HashMap<UpdateId, RichUpdate>>>);
+pub(crate) struct RichUpdates(Arc<RichUpdatesInner>);
 
 impl RichUpdates {
     pub(crate) fn take(&self, id: UpdateId) -> RichUpdate {
-        self.0.lock().remove(&id).unwrap_or_default()
+        if self.0.count.load(Ordering::Acquire) == 0 {
+            return RichUpdate::default();
+        }
+        let removed = self.0.entries.lock().remove(&id);
+        match removed {
+            Some(rich) => {
+                self.0.count.fetch_sub(1, Ordering::AcqRel);
+                rich
+            }
+            None => RichUpdate::default(),
+        }
+    }
+
+    fn insert(&self, id: UpdateId, rich: RichUpdate) {
+        let is_new = self.0.entries.lock().insert(id, rich).is_none();
+        if is_new {
+            self.0.count.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
@@ -153,7 +177,7 @@ impl RichPolling {
                 if matches!(update.kind, UpdateKind::Message(_))
                     && (rich.message.is_some() || rich.reply.is_some())
                 {
-                    self.rich.0.lock().insert(update.id, rich);
+                    self.rich.insert(update.id, rich);
                 }
                 return Some(Ok(update));
             }

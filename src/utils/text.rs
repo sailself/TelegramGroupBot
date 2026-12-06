@@ -1,7 +1,8 @@
 //! Character-safe text helpers shared across handlers and providers.
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -9,19 +10,31 @@ struct TagMatchers {
     closing: Regex,
     opening: Regex,
 }
-static TAG_MATCHERS: LazyLock<Mutex<HashMap<String, Arc<TagMatchers>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static TAG_MATCHERS: LazyLock<RwLock<HashMap<String, Arc<TagMatchers>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 const TAG_CACHE_CAPACITY: usize = 32;
 
+fn is_regex_meta(c: char) -> bool {
+    matches!(
+        c,
+        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+    )
+}
+
 fn tag_matchers(tag: &str) -> Option<Arc<TagMatchers>> {
-    if let Some(matchers) = TAG_MATCHERS.lock().get(tag).cloned() {
+    if let Some(matchers) = TAG_MATCHERS.read().get(tag).cloned() {
         return Some(matchers);
     }
-    let escaped = tag
-        .chars()
-        .map(|c| regex::escape(&c.to_string()))
-        .collect::<Vec<_>>()
-        .join(r"\p{Cf}*");
+    let mut escaped = String::with_capacity(tag.len() * 8);
+    for (idx, c) in tag.chars().enumerate() {
+        if idx > 0 {
+            escaped.push_str(r"\p{Cf}*");
+        }
+        if is_regex_meta(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
     let matchers = Arc::new(TagMatchers {
         closing: Regex::new(&format!(
             r"(?i)<([\s\p{{Cf}}]*/[\s\p{{Cf}}]*{}[\s\p{{Cf}}]*>)",
@@ -34,7 +47,7 @@ fn tag_matchers(tag: &str) -> Option<Arc<TagMatchers>> {
         ))
         .ok()?,
     });
-    let mut cache = TAG_MATCHERS.lock();
+    let mut cache = TAG_MATCHERS.write();
     if cache.len() < TAG_CACHE_CAPACITY {
         cache
             .entry(tag.to_string())
@@ -83,6 +96,9 @@ pub fn truncate_for_log(text: &str, max_chars: usize) -> String {
 /// re-casing or padding the tag; a longer tag name (`</sources>`) is left
 /// alone.
 pub fn neutralize_closing_tag(content: &str, tag: &str) -> String {
+    if !content.contains('<') {
+        return content.to_string();
+    }
     match tag_matchers(tag) {
         Some(matchers) => matchers.closing.replace_all(content, "&lt;$1").into_owned(),
         None => content.replace(&format!("</{tag}>"), &format!("&lt;/{tag}>")),
@@ -96,29 +112,51 @@ pub fn neutralize_closing_tag(content: &str, tag: &str) -> String {
 /// forms — anything starting with the tag name followed by whitespace, `/`,
 /// or `>` — while a longer tag name (`<sourcemap>`) is left untouched.
 pub fn neutralize_tag(content: &str, tag: &str) -> String {
-    let closing = neutralize_closing_tag(content, tag);
+    if !content.contains('<') {
+        return content.to_string();
+    }
     match tag_matchers(tag) {
-        Some(matchers) => matchers
-            .opening
-            .replace_all(&closing, "&lt;$1$2")
-            .into_owned(),
-        None => closing.replace(&format!("<{tag}>"), &format!("&lt;{tag}>")),
+        Some(matchers) => {
+            let after_closing: Cow<'_, str> = matchers.closing.replace_all(content, "&lt;$1");
+            match matchers.opening.replace_all(&after_closing, "&lt;$1$2") {
+                Cow::Borrowed(_) => after_closing.into_owned(),
+                Cow::Owned(owned) => owned,
+            }
+        }
+        None => content
+            .replace(&format!("</{tag}>"), &format!("&lt;/{tag}>"))
+            .replace(&format!("<{tag}>"), &format!("&lt;{tag}>")),
+    }
+}
+
+/// Append `text` to `dst`, escaping the characters Telegram's HTML parse mode treats specially.
+pub fn push_escaped_html(dst: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut last = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let replacement = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if i > last {
+            dst.push_str(&text[last..i]);
+        }
+        dst.push_str(replacement);
+        last = i + 1;
+    }
+    if last < bytes.len() {
+        dst.push_str(&text[last..]);
     }
 }
 
 /// Escape the characters Telegram's HTML parse mode treats specially.
 pub fn escape_html(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            _ => escaped.push(ch),
-        }
-    }
+    push_escaped_html(&mut escaped, text);
     escaped
 }
 
@@ -132,19 +170,21 @@ pub fn split_for_telegram(text: &str, max_chars: usize) -> Vec<String> {
 
     let mut parts = Vec::new();
     let mut current = String::new();
+    let mut current_chars = 0usize;
 
     for line in text.lines() {
-        let line = if current.is_empty() {
-            line.to_string()
-        } else {
-            format!("\n{line}")
-        };
-        if current.chars().count() + line.chars().count() > max_chars && !current.is_empty() {
-            parts.push(current);
-            current = line.trim_start_matches('\n').to_string();
-        } else {
-            current.push_str(&line);
+        let line_chars = line.chars().count();
+        let added = line_chars + usize::from(!current.is_empty());
+        if !current.is_empty() && current_chars + added > max_chars {
+            parts.push(std::mem::take(&mut current));
+            current_chars = 0;
         }
+        if !current.is_empty() {
+            current.push('\n');
+            current_chars += 1;
+        }
+        current.push_str(line);
+        current_chars += line_chars;
     }
 
     if !current.is_empty() {
@@ -156,6 +196,18 @@ pub fn split_for_telegram(text: &str, max_chars: usize) -> Vec<String> {
     } else {
         parts
     }
+}
+
+/// Redact configured credentials before bounding an external failure excerpt.
+pub fn external_failure_excerpt(text: &str) -> String {
+    let mut safe: Cow<'_, str> = Cow::Borrowed(text);
+    for secret in crate::config::CONFIG.secret_values() {
+        if safe.contains(secret) {
+            safe = Cow::Owned(safe.replace(secret, "[REDACTED]"));
+        }
+    }
+    let truncated = truncate_to_chars(&safe, 512);
+    truncated.to_string()
 }
 
 #[cfg(test)]
@@ -320,17 +372,6 @@ mod cache_tests {
             let safe = neutralize_tag(&content, &tag);
             assert!(!safe.contains(&format!("</{tag}>")));
         }
-        assert!(TAG_MATCHERS.lock().len() <= TAG_CACHE_CAPACITY);
+        assert!(TAG_MATCHERS.read().len() <= TAG_CACHE_CAPACITY);
     }
-}
-
-/// Redact configured credentials before bounding an external failure excerpt.
-pub fn external_failure_excerpt(text: &str) -> String {
-    let mut safe = text.to_string();
-    for secret in crate::config::CONFIG.secret_values() {
-        if !secret.is_empty() {
-            safe = safe.replace(secret, "[REDACTED]");
-        }
-    }
-    truncate_to_chars(&safe, 512).to_string()
 }

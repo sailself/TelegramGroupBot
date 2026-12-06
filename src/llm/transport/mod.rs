@@ -22,7 +22,7 @@ pub use body::{
 pub use error::ProviderError;
 pub use retry::RetryPolicy;
 
-use self::body::{summarize_error_body, usage_limit_notice, ERROR_BODY_LIMIT};
+use self::body::{parse_error_body, ERROR_BODY_LIMIT};
 use self::retry::retry_after_from_headers;
 use crate::llm::audit::{
     log_llm_request_started, record_llm_request_failure, record_llm_request_success,
@@ -263,9 +263,9 @@ where
                 Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 Err(_) => String::new(),
             };
-            let summary = summarize_error_body(&body);
+            let (summary, usage_limit) = parse_error_body(&body);
             let usage_limit = (status == StatusCode::TOO_MANY_REQUESTS)
-                .then(|| usage_limit_notice(&body))
+                .then_some(usage_limit)
                 .flatten();
             let error = match usage_limit {
                 Some(notice) => ProviderError::UsageLimit {

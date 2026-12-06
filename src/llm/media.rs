@@ -1,10 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::{self, StreamExt};
 use regex::Regex;
 use std::sync::LazyLock;
 use tracing::error;
 
+use crate::config::CONFIG;
 use crate::llm::audit::LlmUsageRecord;
 use crate::llm::transport::{call_with_retry, read_body_limited, LlmCall, RetryPolicy};
 use crate::utils::http::get_http_client;
@@ -68,6 +70,45 @@ pub async fn download_media_limited(url: &str, max_bytes: usize) -> Option<Vec<u
             None
         }
     }
+}
+
+pub async fn download_media_ordered(
+    urls: &[String],
+    max_bytes: usize,
+    concurrency: usize,
+) -> Vec<Option<Vec<u8>>> {
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    let mut results = Vec::with_capacity(urls.len());
+    let mut stream = stream::iter(urls.iter().cloned())
+        .map(|url| async move { download_media_limited(&url, max_bytes).await })
+        .buffered(concurrency.max(1));
+    while let Some(item) = stream.next().await {
+        results.push(item);
+    }
+    results
+}
+
+pub(crate) fn spawn_cwd_image_uploads(images: Vec<Vec<u8>>, model: String, prompt: String) {
+    let api_key = CONFIG.cwd_pw.api_key.trim();
+    if api_key.is_empty() || images.is_empty() {
+        return;
+    }
+    let api_key = api_key.to_string();
+    tokio::spawn(async move {
+        for image in images {
+            let mime_type = detect_mime_type(&image).unwrap_or_else(|| "image/png".to_string());
+            let _ = crate::tools::cwd_uploader::upload_image_bytes_to_cwd(
+                &image,
+                &api_key,
+                &mime_type,
+                Some(model.as_str()),
+                Some(prompt.as_str()),
+            )
+            .await;
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
