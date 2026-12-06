@@ -80,6 +80,15 @@ pub enum ImageGenerationModel {
 pub enum PendingImageCommand {
     Img,
     Image,
+    Paintme,
+    Portraitme,
+}
+
+impl PendingImageCommand {
+    /// Commands whose interactive menu only asks for the image model before running.
+    pub fn is_single_step_model_picker(self) -> bool {
+        matches!(self, Self::Img | Self::Paintme | Self::Portraitme)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
