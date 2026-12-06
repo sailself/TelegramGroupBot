@@ -207,7 +207,7 @@ fn build_merge_input(summaries: &[ChunkSummary]) -> String {
     let sections = summaries
         .iter()
         .enumerate()
-        .map(|(index, summary)| format!("第{}段（共{}段）：\n{}", index + 1, total, &summary.text))
+        .map(|(index, summary)| format!("第{}段（共{}段）：\n{}", index + 1, total, summary.text))
         .collect::<Vec<_>>()
         .join("\n\n");
 
