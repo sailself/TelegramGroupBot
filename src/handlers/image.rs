@@ -47,10 +47,10 @@ pub use selection::{
 pub(super) const IMAGE_CAPTION_LIMIT: usize = 1000;
 const IMAGE_CAPTION_PROMPT_PREVIEW: usize = 900;
 #[derive(Debug, Clone)]
-struct ImageRequestContext {
-    prompt: String,
-    image_urls: Vec<String>,
-    link_context: String,
+pub(super) struct ImageRequestContext {
+    pub(super) prompt: String,
+    pub(super) image_urls: Vec<String>,
+    pub(super) link_context: String,
 }
 
 pub(super) async fn build_image_caption(model_name: &str, prompt: &str) -> String {
@@ -455,7 +455,11 @@ async fn finalize_image_request(
         selected_model
     };
 
-    let prompt = format!("{}{}", request.prompt, request.link_context);
+    let persona_portrait = match request.command {
+        PendingImageCommand::Paintme => Some(false),
+        PendingImageCommand::Portraitme => Some(true),
+        PendingImageCommand::Img | PendingImageCommand::Image => None,
+    };
 
     let processing_message_id = MessageId(request.selection_message_id as i32);
     crate::utils::telegram::run_with_status_message(
@@ -465,6 +469,33 @@ async fn finalize_image_request(
         "Failed to generate your image. Please try again.",
         async {
             let _heavy_permit = _heavy_permit;
+
+            let (prompt, caption_prompt) = if let Some(portrait) = persona_portrait {
+                bot.edit_message_text(
+                    ChatId(request.chat_id),
+                    processing_message_id,
+                    "Creating your image prompt...",
+                )
+                .await?;
+                let typing_chat_action = start_chat_action_heartbeat(
+                    bot.clone(),
+                    ChatId(request.chat_id),
+                    ChatAction::Typing,
+                );
+                let generated = crate::handlers::persona::generate_persona_image_prompt(
+                    portrait,
+                    &request.prompt,
+                    audit_context.as_ref(),
+                )
+                .await?;
+                drop(typing_chat_action);
+                (generated.clone(), std::borrow::Cow::Owned(generated))
+            } else {
+                (
+                    format!("{}{}", request.prompt, request.link_context),
+                    std::borrow::Cow::Borrowed(request.prompt.as_str()),
+                )
+            };
 
             let _chat_action = start_chat_action_heartbeat(
                 bot.clone(),
@@ -551,7 +582,7 @@ async fn finalize_image_request(
                 Ok(images) => images,
                 Err(err) => return Err(anyhow::anyhow!(err.0)),
             };
-            let caption = build_image_caption(&model_name, &request.prompt).await;
+            let caption = build_image_caption(&model_name, caption_prompt.as_ref()).await;
 
             super::image_delivery::deliver_generated_images(
                 bot,
@@ -636,6 +667,71 @@ async fn gif_reference_urls(bot: &Bot, message: &Message) -> Result<Vec<String>>
         })?);
     }
     Ok(urls)
+}
+
+fn resolve_image_model_picker_state(
+    default_model: &str,
+    gemini_available: bool,
+    codex_available: bool,
+    codex_limit: Option<crate::llm::codex_quota::CodexUsageLimitError>,
+) -> std::result::Result<Option<ImageGenerationModel>, String> {
+    if !gemini_available && !codex_available {
+        return Err(no_image_model_message(codex_limit));
+    }
+    if !(gemini_available && codex_available) {
+        return Ok(None);
+    }
+
+    let default_image_model = match resolve_default_image_generation_model(
+        default_model,
+        gemini_available,
+        codex_available,
+        codex_limit,
+    ) {
+        Ok(model) => model,
+        Err(_) if gemini_available => ImageGenerationModel::Gemini,
+        Err(_) => ImageGenerationModel::CodexGptImage2,
+    };
+    Ok(Some(default_image_model))
+}
+
+pub(super) fn image_model_availability() -> std::result::Result<Option<ImageGenerationModel>, String>
+{
+    resolve_image_model_picker_state(
+        &CONFIG.models.default_image_model,
+        CONFIG.gemini_api_available(),
+        crate::llm::codex_image::codex_image_available(),
+        crate::llm::codex_quota::active_limit(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn enqueue_image_model_picker(
+    bot: &Bot,
+    state: &AppState,
+    message: &Message,
+    user_id: i64,
+    command: PendingImageCommand,
+    context: ImageRequestContext,
+    audit_context: Option<&LlmAuditContext>,
+    default_image_model: ImageGenerationModel,
+) -> Result<()> {
+    let request_key = format!("{}_{}", message.chat.id.0, message.id.0);
+    let keyboard = build_image_model_keyboard(&request_key, true, true, default_image_model);
+    enqueue_image_selection(
+        bot,
+        state,
+        message,
+        user_id,
+        command,
+        context,
+        audit_context,
+        "Choose an image model:".to_string(),
+        keyboard,
+        ImageSelectionStage::Model,
+        None,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -792,35 +888,20 @@ pub async fn img_handler(
         return Ok(());
     }
 
-    let gemini_available = CONFIG.gemini_api_available();
-    let codex_available = crate::llm::codex_image::codex_image_available();
-    if !gemini_available && !codex_available {
-        bot.send_message(
-            message.chat.id,
-            no_image_model_message(crate::llm::codex_quota::active_limit()),
-        )
-        .reply_parameters(ReplyParameters::new(message.id))
-        .await?;
-        return Ok(());
-    }
-
-    let default_image_model = match resolve_default_image_generation_model(
-        &CONFIG.models.default_image_model,
-        gemini_available,
-        codex_available,
-        crate::llm::codex_quota::active_limit(),
-    ) {
-        Ok(model) => model,
-        Err(_) if gemini_available => ImageGenerationModel::Gemini,
-        Err(_) => ImageGenerationModel::CodexGptImage2,
+    let picker_default = match image_model_availability() {
+        Ok(default_model) => default_model,
+        Err(err_message) => {
+            bot.send_message(message.chat.id, err_message)
+                .reply_parameters(ReplyParameters::new(message.id))
+                .await?;
+            return Ok(());
+        }
     };
 
-    if gemini_available && codex_available {
+    if let Some(default_image_model) = picker_default {
         drop(_heavy_permit);
         let audit_context = create_command_audit_context(&state, &message, "img").await;
-        let request_key = format!("{}_{}", message.chat.id.0, message.id.0);
-        let keyboard = build_image_model_keyboard(&request_key, true, true, default_image_model);
-        return enqueue_image_selection(
+        return enqueue_image_model_picker(
             &bot,
             &state,
             &message,
@@ -828,10 +909,7 @@ pub async fn img_handler(
             PendingImageCommand::Img,
             context,
             audit_context.as_ref(),
-            "Choose an image model:".to_string(),
-            keyboard,
-            ImageSelectionStage::Model,
-            None,
+            default_image_model,
         )
         .await;
     }
@@ -1426,5 +1504,22 @@ mod tests {
             },
             Some("image_codex_size:req|1024x1024")
         );
+    }
+
+    #[test]
+    fn image_model_picker_state_requires_picker_only_when_both_models_ready() {
+        assert_eq!(
+            resolve_image_model_picker_state("codex", true, true, None),
+            Ok(Some(ImageGenerationModel::CodexGptImage2))
+        );
+        assert_eq!(
+            resolve_image_model_picker_state("gemini", true, false, None),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_image_model_picker_state("gemini", false, true, None),
+            Ok(None)
+        );
+        assert!(resolve_image_model_picker_state("gemini", false, false, None).is_err());
     }
 }

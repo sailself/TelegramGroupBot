@@ -8,12 +8,16 @@ use teloxide::types::{ChatAction, InputFile, ReplyParameters};
 
 use crate::config::CONFIG;
 use crate::handlers::access::check_command_access_and_rate_limit;
-use crate::handlers::image::{build_image_caption, generate_image_with_configured_default};
+use crate::handlers::image::{
+    build_image_caption, enqueue_image_model_picker, generate_image_with_configured_default,
+    image_model_availability, ImageRequestContext,
+};
 use crate::handlers::responses::{send_response, ResponseContent};
 use crate::llm::audit::create_command_audit_context;
 use crate::llm::text_model::call_configured_text_model;
+use crate::llm::LlmAuditContext;
 use crate::prompts::{PAINTME_SYSTEM_PROMPT, PORTRAIT_SYSTEM_PROMPT, PROFILEME_SYSTEM_PROMPT};
-use crate::state::AppState;
+use crate::state::{AppState, PendingImageCommand};
 use crate::utils::telegram::start_chat_action_heartbeat;
 
 /// Best-effort extraction of the raw JSON object a prompt model was asked to
@@ -174,6 +178,37 @@ fn persona_image_prompt(portrait: bool) -> PersonaImagePrompt {
     }
 }
 
+fn persona_image_command(portrait: bool) -> PendingImageCommand {
+    if portrait {
+        PendingImageCommand::Portraitme
+    } else {
+        PendingImageCommand::Paintme
+    }
+}
+
+pub(super) async fn generate_persona_image_prompt(
+    portrait: bool,
+    formatted_history: &str,
+    audit_context: Option<&LlmAuditContext>,
+) -> Result<String> {
+    let persona = persona_image_prompt(portrait);
+    let (prompt, _prompt_model) =
+        call_configured_text_model(crate::llm::text_model::TextCallRequest {
+            system_prompt: persona.system_prompt,
+            user_content: formatted_history,
+            response_title: persona.title,
+            tools_enabled: false,
+            use_pro: false,
+            media_files: None,
+            prompt_name: Some(persona.prompt_label),
+            audit_context,
+        })
+        .await?;
+    // The model is asked for raw JSON; defensively unfence/extract before it
+    // reaches the image model so a ```json wrapper or preamble can't corrupt it.
+    Ok(sanitize_image_prompt_json(&prompt))
+}
+
 pub async fn paintme_handler(
     bot: Bot,
     state: AppState,
@@ -183,6 +218,58 @@ pub async fn paintme_handler(
     let Some(user_id) = check_command_access_and_rate_limit(&bot, &message, "paintme").await else {
         return Ok(());
     };
+
+    let picker_default = match image_model_availability() {
+        Ok(default_model) => default_model,
+        Err(err_message) => {
+            bot.send_message(message.chat.id, err_message)
+                .reply_parameters(ReplyParameters::new(message.id))
+                .await?;
+            return Ok(());
+        }
+    };
+
+    let history = state
+        .db
+        .select_messages_by_user(
+            message.chat.id.0,
+            user_id,
+            CONFIG.limits.user_history_message_count,
+        )
+        .await?;
+
+    if history.is_empty() {
+        bot.send_message(
+            message.chat.id,
+            "I don't have enough of your messages in this chat yet.",
+        )
+        .reply_parameters(ReplyParameters::new(message.id))
+        .await?;
+        return Ok(());
+    }
+
+    let persona = persona_image_prompt(portrait);
+    let audit_context = create_command_audit_context(&state, &message, persona.audit_label).await;
+    let formatted_history = format_user_history(&history);
+
+    if let Some(default_image_model) = picker_default {
+        return enqueue_image_model_picker(
+            &bot,
+            &state,
+            &message,
+            user_id,
+            persona_image_command(portrait),
+            ImageRequestContext {
+                prompt: formatted_history,
+                image_urls: Vec::new(),
+                link_context: String::new(),
+            },
+            audit_context.as_ref(),
+            default_image_model,
+        )
+        .await;
+    }
+
     let _heavy_permit = state.acquire_heavy_command_permit().await;
 
     let processing_message = bot
@@ -198,46 +285,10 @@ pub async fn paintme_handler(
             let _heavy_permit = _heavy_permit;
             let typing_chat_action =
                 start_chat_action_heartbeat(bot.clone(), message.chat.id, ChatAction::Typing);
-            let history = state
-                .db
-                .select_messages_by_user(
-                    message.chat.id.0,
-                    user_id,
-                    CONFIG.limits.user_history_message_count,
-                )
-                .await?;
-
-            if history.is_empty() {
-                bot.edit_message_text(
-                    message.chat.id,
-                    processing_message.id,
-                    "I don't have enough of your messages in this chat yet.",
-                )
-                .await?;
-                return Ok(());
-            }
-            let persona = persona_image_prompt(portrait);
-            let audit_context =
-                create_command_audit_context(&state, &message, persona.audit_label).await;
-            let formatted_history = format_user_history(&history);
-
-            let (prompt, _prompt_model) =
-                call_configured_text_model(crate::llm::text_model::TextCallRequest {
-                    system_prompt: persona.system_prompt,
-                    user_content: &formatted_history,
-                    response_title: persona.title,
-                    tools_enabled: false,
-                    use_pro: false,
-                    media_files: None,
-                    prompt_name: Some(persona.prompt_label),
-                    audit_context: audit_context.as_ref(),
-                })
-                .await?;
+            let prompt =
+                generate_persona_image_prompt(portrait, &formatted_history, audit_context.as_ref())
+                    .await?;
             drop(typing_chat_action);
-
-            // The model is asked for raw JSON; defensively unfence/extract before it
-            // reaches the image model so a ```json wrapper or preamble can't corrupt it.
-            let prompt = sanitize_image_prompt_json(&prompt);
 
             let status_text = if portrait {
                 "Generating your portrait..."
@@ -298,6 +349,8 @@ mod tests {
         assert_ne!(paint.system_prompt, portrait.system_prompt);
         assert_eq!(paint.prompt_label, "PAINTME_SYSTEM_PROMPT");
         assert_eq!(portrait.prompt_label, "PORTRAIT_SYSTEM_PROMPT");
+        assert_eq!(persona_image_command(false), PendingImageCommand::Paintme);
+        assert_eq!(persona_image_command(true), PendingImageCommand::Portraitme);
     }
 
     #[test]

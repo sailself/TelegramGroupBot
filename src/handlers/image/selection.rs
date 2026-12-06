@@ -310,17 +310,23 @@ pub async fn image_selection_callback(
             request.deadline = tokio::time::Instant::now()
                 + Duration::from_secs(CONFIG.limits.model_selection_timeout);
             let command = request.command;
-            // /img has nothing more to ask: take the request now so the
-            // timeout task can no longer race this selection.
-            let ready_request = match command {
-                PendingImageCommand::Img => entry.take(),
-                PendingImageCommand::Image => None,
+            // Single-step model pickers have nothing more to ask: take the
+            // request now so the timeout task can no longer race this selection.
+            let ready_request = if command.is_single_step_model_picker() {
+                entry.take()
+            } else {
+                None
             };
             (command, ready_request)
         };
 
         match (next_command, model) {
-            (PendingImageCommand::Img, _) => {
+            (
+                PendingImageCommand::Img
+                | PendingImageCommand::Paintme
+                | PendingImageCommand::Portraitme,
+                _,
+            ) => {
                 if let Some(request) = ready_request {
                     drop(selection_guard);
                     finalize_image_request(&bot, &state, request, None, None).await?;
@@ -618,5 +624,13 @@ mod tests {
             assert_eq!(pending.count(), 0);
             assert!(pending.entry("req").take().is_none());
         }
+    }
+
+    #[test]
+    fn single_step_model_picker_commands_include_img_and_persona_commands() {
+        assert!(PendingImageCommand::Img.is_single_step_model_picker());
+        assert!(PendingImageCommand::Paintme.is_single_step_model_picker());
+        assert!(PendingImageCommand::Portraitme.is_single_step_model_picker());
+        assert!(!PendingImageCommand::Image.is_single_step_model_picker());
     }
 }
