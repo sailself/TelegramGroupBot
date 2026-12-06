@@ -8,14 +8,13 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::Response;
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 use url::Url;
 
 use crate::config::CONFIG;
 use crate::llm::media::{detect_mime_type, redact_url_for_log, MediaFile, MediaKind};
-use crate::tools::telegraph_extractor::TelegraphContent;
+use crate::tools::telegraph_extractor::{TelegraphContent, TELEGRAPH_HOSTS};
 use crate::tools::twitter_extractor::{parse_allowed_media_url, TwitterAttachment, TwitterContent};
 use crate::utils::http::{get_http_client_no_redirect, parse_https_allowlisted};
 
@@ -126,6 +125,10 @@ pub(crate) async fn read_external_media_response(
     if per_file_max == 0 {
         bail!("external media per-file limit must be positive")
     }
+    let declared_len = response
+        .content_length()
+        .map(|length| (length as usize).min(per_file_max).min(1024 * 1024))
+        .unwrap_or(0);
     if response
         .content_length()
         .is_some_and(|length| length > per_file_max as u64)
@@ -134,7 +137,7 @@ pub(crate) async fn read_external_media_response(
     }
 
     let mut reservation = budget.reservation();
-    let mut body = Vec::new();
+    let mut body = Vec::with_capacity(declared_len);
     while let Some(chunk) = response.chunk().await? {
         if body.len().saturating_add(chunk.len()) > per_file_max {
             bail!("external media body exceeds per-file limit")
@@ -205,11 +208,7 @@ pub(crate) fn twitter_video_request(
 }
 
 fn telegraph_media_url(raw_url: &str) -> Result<Url> {
-    parse_https_allowlisted(
-        "telegraph media",
-        raw_url,
-        Some(&["telegra.ph", "graph.org"]),
-    )
+    parse_https_allowlisted("telegraph media", raw_url, Some(TELEGRAPH_HOSTS))
 }
 
 fn validate_media_url(url: &str, source: MediaSource) -> Result<Url> {
@@ -262,14 +261,6 @@ fn video_mime_from_url(url: &str) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-#[cfg(test)]
-fn resolve_video_mime_type(url: &str, _content_type: Option<&str>, bytes: &[u8]) -> String {
-    video_mime_from_url(url)
-        .map(ToString::to_string)
-        .or_else(|| detect_mime_type(bytes))
-        .unwrap_or_else(|| "video/mp4".to_string())
 }
 
 async fn start_request(request: &ExternalMediaRequest) -> Result<Response> {
@@ -431,18 +422,15 @@ where
         return Vec::new();
     }
     let fanout = fanout.max(1);
-    let semaphore = Arc::new(Semaphore::new(fanout));
     let mut workers = JoinSet::new();
     let mut task_indices = std::collections::HashMap::new();
     let mut waiting = requests.into_iter().enumerate();
     let spawn = |workers: &mut JoinSet<_>, ordinal, request: ExternalMediaRequest| {
-        let semaphore = semaphore.clone();
         let start = start.clone();
         workers
             .spawn(async move {
-                let permit = semaphore.acquire_owned().await.ok();
                 let response = start_logged(start, request.clone()).await;
-                (ordinal, request, response, permit)
+                (ordinal, request, response)
             })
             .id()
     };
@@ -456,9 +444,9 @@ where
         loop {
             while !ready.contains_key(&next) {
                 match workers.join_next_with_id().await {
-                    Some(Ok((id, (ordinal, request, response, permit)))) => {
+                    Some(Ok((id, (ordinal, request, response)))) => {
                         task_indices.remove(&id);
-                        ready.insert(ordinal, Some((request, response, permit)));
+                        ready.insert(ordinal, Some((request, response)));
                     }
                     Some(Err(err)) => {
                         warn!("External media worker failed: {err}");
@@ -469,7 +457,7 @@ where
                     None => return,
                 }
             }
-            if let Some(Some((request, response, permit))) = ready.remove(&next) {
+            if let Some(Some((request, response))) = ready.remove(&next) {
                 let fallback_start = {
                     let start = start.clone();
                     move |fallback| start_logged(start, fallback)
@@ -479,7 +467,6 @@ where
                 {
                     collected.push(file);
                 }
-                drop(permit);
             }
             next += 1;
             if let Some((ordinal, request)) = waiting.next() {
@@ -493,18 +480,19 @@ where
     {
         warn!("External media collection deadline exhausted");
     }
-    // Dropping ready releases open bodies/permits; dropping workers aborts starts.
+    // Dropping ready releases open bodies; dropping workers aborts starts.
     collected
 }
 
-pub async fn download_telegraph_media(
-    contents: &[TelegraphContent],
+pub async fn download_enrichment_media(
+    telegraph_contents: &[TelegraphContent],
+    twitter_contents: &[TwitterContent],
     max_files: usize,
     budget: &ExternalMediaBudget,
 ) -> Vec<MediaFile> {
     let mut requests = Vec::new();
     let mut index = 0;
-    for content in contents {
+    for content in telegraph_contents {
         for url in &content.image_urls {
             if requests.len() >= max_files {
                 break;
@@ -531,40 +519,14 @@ pub async fn download_telegraph_media(
             });
             index += 1;
         }
+        if requests.len() >= max_files {
+            break;
+        }
     }
-    collect_external_media(
-        requests,
-        budget,
-        CONFIG.external_media.enrich_fanout,
-        |request| async move { start_request(&request).await },
-    )
-    .await
-}
-
-pub async fn download_twitter_media(
-    contents: &[TwitterContent],
-    max_files: usize,
-    budget: &ExternalMediaBudget,
-) -> Vec<MediaFile> {
-    collect_external_media(
-        twitter_media_requests(contents, max_files),
-        budget,
-        CONFIG.external_media.enrich_fanout,
-        |request| async move { start_request(&request).await },
-    )
-    .await
-}
-
-fn twitter_media_requests(
-    contents: &[TwitterContent],
-    max_files: usize,
-) -> Vec<ExternalMediaRequest> {
-    let mut requests = Vec::new();
-    let mut index = 0;
-    for content in contents {
+    for content in twitter_contents {
         for attachment in &content.attachment_plan {
             if requests.len() >= max_files {
-                return requests;
+                break;
             }
             match attachment {
                 TwitterAttachment::Image { url } => requests.push(ExternalMediaRequest {
@@ -580,8 +542,17 @@ fn twitter_media_requests(
             }
             index += 1;
         }
+        if requests.len() >= max_files {
+            break;
+        }
     }
-    requests
+    collect_external_media(
+        requests,
+        budget,
+        CONFIG.external_media.enrich_fanout,
+        |request| async move { start_request(&request).await },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1467,29 +1438,5 @@ mod tests {
             "a mid-stream overflow must refund its partial reservation"
         );
         server.join().unwrap();
-    }
-
-    #[test]
-    fn video_mime_preserves_url_then_bytes_then_default_precedence() {
-        assert_eq!(
-            resolve_video_mime_type(
-                "https://video.twimg.com/v.mp4",
-                Some("application/octet-stream"),
-                b"bad"
-            ),
-            "video/mp4"
-        );
-        assert_eq!(
-            resolve_video_mime_type(
-                "https://video.twimg.com/v",
-                Some("application/octet-stream"),
-                &[0x1a, 0x45, 0xdf, 0xa3, 0x93, 0x42, 0x86, 0x81],
-            ),
-            "video/webm"
-        );
-        assert_eq!(
-            resolve_video_mime_type("https://video.twimg.com/v", None, b"bad"),
-            "video/mp4"
-        );
     }
 }

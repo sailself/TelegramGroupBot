@@ -1,5 +1,3 @@
-use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -11,6 +9,7 @@ use crate::config::CONFIG;
 use crate::llm::brave_search::BraveSearch;
 use crate::llm::exa_search::ExaSearch;
 use crate::llm::jina_search::JinaSearch;
+pub use crate::llm::tool_loop::BoxFuture;
 use crate::llm::transport::RetryPolicy;
 use crate::utils::text::truncate_with_ellipsis;
 use crate::utils::ttl_cache::TtlCache;
@@ -29,8 +28,6 @@ pub(crate) const WEB_SEARCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// a failing or rate-limited backend falls through at once instead of
 /// sleeping on `Retry-After` inside its slice.
 pub(crate) const WEB_SEARCH_RETRY_POLICY: RetryPolicy = RetryPolicy::linear(1, Duration::ZERO);
-
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug, Clone)]
 pub struct SearchResult {
@@ -122,6 +119,7 @@ fn cache_ttl() -> Duration {
     Duration::from_secs(CONFIG.search.cache_ttl_seconds)
 }
 
+#[cfg(test)]
 fn get_cached(query: &str, max_results: usize) -> Option<Vec<SearchResult>> {
     SEARCH_CACHE.lock().get(&cache_key(query, max_results))
 }
@@ -129,6 +127,7 @@ fn get_cached(query: &str, max_results: usize) -> Option<Vec<SearchResult>> {
 /// Cache a completed search. Empty result sets are not cached: they are
 /// usually a provider hiccup, and caching them would pin "no results" for
 /// the whole TTL. A zero WEB_SEARCH_CACHE_TTL_SECONDS disables the cache.
+#[cfg(test)]
 fn cache_search_results(query: &str, max_results: usize, results: &[SearchResult]) {
     if results.is_empty() {
         return;
@@ -217,7 +216,8 @@ pub async fn search_web(query: &str, max_results: Option<usize>) -> Result<Vec<S
         .unwrap_or(DEFAULT_MAX_RESULTS)
         .clamp(1, MAX_RESULTS_LIMIT);
 
-    if let Some(results) = get_cached(query, max_results) {
+    let cache_key = cache_key(query, max_results);
+    if let Some(results) = SEARCH_CACHE.lock().get(&cache_key) {
         return Ok(results);
     }
 
@@ -234,7 +234,9 @@ pub async fn search_web(query: &str, max_results: Option<usize>) -> Result<Vec<S
         WEB_SEARCH_PROVIDER_DEADLINE,
     )
     .await?;
-    cache_search_results(query, max_results, &results);
+    if !results.is_empty() {
+        SEARCH_CACHE.lock().insert(cache_key, results.clone());
+    }
     Ok(results)
 }
 

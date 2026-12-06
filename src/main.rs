@@ -264,12 +264,7 @@ async fn main() -> HandlerResult {
         )
         .endpoint(ignore_message);
 
-    let callback_state = state.clone();
-    let callback_handler =
-        Update::filter_callback_query().endpoint(move |bot: Bot, query: CallbackQuery| {
-            let state = callback_state.clone();
-            async move { handle_callback_query(bot, state, query).await }
-        });
+    let callback_handler = Update::filter_callback_query().endpoint(handle_callback_query);
 
     let handler = dptree::entry()
         .branch(message_handler)
@@ -483,45 +478,42 @@ async fn handle_command(
 }
 
 async fn handle_callback_query(bot: Bot, state: AppState, query: CallbackQuery) -> HandlerResult {
-    let Some(data) = query.data.clone() else {
-        return Ok(());
-    };
-    if data.starts_with(MODEL_CALLBACK_PREFIX) {
-        spawn_logged(
-            "model selection callback",
-            qa::model_selection_callback(bot, state, query),
-        );
-        return Ok(());
-    }
-    if data.starts_with(AGENT_MODEL_CALLBACK_PREFIX) {
-        spawn_logged(
-            "agent model callback",
-            handlers::agent_model_picker::agent_model_callback(bot, state, query),
-        );
-        return Ok(());
-    }
-    if data.starts_with(handlers::video::selection::VID2_CALLBACK_PREFIX) {
-        spawn_logged(
-            "vid2 selection callback",
-            handlers::video::selection::handle_callback(bot, state, query),
-        );
-        return Ok(());
-    }
-    if data.starts_with(CODEX_MODEL_SELECT_CALLBACK_PREFIX)
-        || data.starts_with(CODEX_MODEL_PAGE_CALLBACK_PREFIX)
-        || data.starts_with(CODEX_REASONING_SELECT_CALLBACK_PREFIX)
-    {
-        spawn_logged(
-            "codex admin callback",
-            handlers::codex_admin::codex_admin_callback(bot, state, query),
-        );
-        return Ok(());
-    }
-    if is_image_selection_callback(&data) {
-        spawn_logged(
-            "image selection callback",
-            handlers::image::image_selection_callback(bot, state, query),
-        );
+    match query.data.as_deref() {
+        Some(data) if data.starts_with(MODEL_CALLBACK_PREFIX) => {
+            spawn_logged(
+                "model selection callback",
+                qa::model_selection_callback(bot, state, query),
+            );
+        }
+        Some(data) if data.starts_with(AGENT_MODEL_CALLBACK_PREFIX) => {
+            spawn_logged(
+                "agent model callback",
+                handlers::agent_model_picker::agent_model_callback(bot, state, query),
+            );
+        }
+        Some(data) if data.starts_with(handlers::video::selection::VID2_CALLBACK_PREFIX) => {
+            spawn_logged(
+                "vid2 selection callback",
+                handlers::video::selection::handle_callback(bot, state, query),
+            );
+        }
+        Some(data)
+            if data.starts_with(CODEX_MODEL_SELECT_CALLBACK_PREFIX)
+                || data.starts_with(CODEX_MODEL_PAGE_CALLBACK_PREFIX)
+                || data.starts_with(CODEX_REASONING_SELECT_CALLBACK_PREFIX) =>
+        {
+            spawn_logged(
+                "codex admin callback",
+                handlers::codex_admin::codex_admin_callback(bot, state, query),
+            );
+        }
+        Some(data) if is_image_selection_callback(data) => {
+            spawn_logged(
+                "image selection callback",
+                handlers::image::image_selection_callback(bot, state, query),
+            );
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -538,7 +530,7 @@ async fn handle_text_message(
     message: Message,
     rich: RichUpdate,
 ) -> HandlerResult {
-    if let Some(text) = message.text().or_else(|| message.caption()) {
+    if let Some(text) = utils::telegram::message_text_or_caption(&message) {
         if text.trim_start().starts_with('/') && rich.message.is_none() {
             return Ok(());
         }

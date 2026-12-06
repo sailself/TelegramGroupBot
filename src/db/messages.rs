@@ -20,27 +20,41 @@ impl Database {
         start_message_id: i64,
         max_messages: usize,
     ) -> Result<Vec<MessageRow>> {
-        let mut seen = std::collections::HashSet::new();
-        let mut rows = Vec::new();
-        let mut next = Some(start_message_id);
-        while rows.len() < max_messages {
-            let Some(id) = next else { break };
-            if !seen.insert(id) {
-                break;
-            }
-            let row = sqlx::query_as::<_, MessageRow>(
-                "SELECT id, message_id, chat_id, user_id, username, text, language, date, reply_to_message_id, asks_ai, ai_command, is_synthetic_record FROM messages WHERE chat_id = ? AND message_id = ?",
-            )
-            .bind(chat_id)
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
-            let Some(row) = row else { break };
-            next = row.reply_to_message_id;
-            rows.push(row);
+        if max_messages == 0 {
+            return Ok(Vec::new());
         }
-        rows.reverse();
-        Ok(rows)
+        let max_depth = i64::try_from(max_messages).unwrap_or(i64::MAX);
+        sqlx::query_as::<_, MessageRow>(
+            "WITH RECURSIVE chain(\
+                 depth, message_id, chat_id, user_id, username, text, date, \
+                 reply_to_message_id, asks_ai, ai_command, is_synthetic_record, path\
+             ) AS (\
+                 SELECT 1, m.message_id, m.chat_id, m.user_id, m.username, m.text, m.date, \
+                        m.reply_to_message_id, m.asks_ai, m.ai_command, m.is_synthetic_record, \
+                        ',' || m.message_id || ',' \
+                 FROM messages m \
+                 WHERE m.chat_id = ? AND m.message_id = ? \
+                 UNION ALL \
+                 SELECT c.depth + 1, p.message_id, p.chat_id, p.user_id, p.username, p.text, p.date, \
+                        p.reply_to_message_id, p.asks_ai, p.ai_command, p.is_synthetic_record, \
+                        c.path || p.message_id || ',' \
+                 FROM chain c \
+                 JOIN messages p ON p.chat_id = ? AND p.message_id = c.reply_to_message_id \
+                 WHERE c.depth < ? AND c.reply_to_message_id IS NOT NULL \
+                   AND instr(c.path, ',' || p.message_id || ',') = 0\
+             ) \
+             SELECT message_id, chat_id, user_id, username, text, date, \
+                    reply_to_message_id, asks_ai, ai_command, is_synthetic_record \
+             FROM chain \
+             ORDER BY depth DESC",
+        )
+        .bind(chat_id)
+        .bind(start_message_id)
+        .bind(chat_id)
+        .bind(max_depth)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Into::into)
     }
 
     pub async fn run_chat_analytics(
@@ -49,22 +63,18 @@ impl Database {
         spec: &crate::llm::analytics::QuerySpec,
     ) -> Result<(crate::llm::analytics::QuerySpec, Vec<AnalyticsRow>)> {
         use crate::llm::analytics::Bind;
-        let spec = crate::llm::analytics::normalize_and_validate(spec.clone())
-            .map_err(anyhow::Error::msg)?;
+        let (spec, normalized_term) =
+            crate::llm::analytics::normalize_and_validate_with_term(spec.clone())
+                .map_err(anyhow::Error::msg)?;
         // Term filters hit the FTS index; refuse while it's rebuilding (mirror search_chat_messages).
-        if spec
-            .filters
-            .term
-            .as_deref()
-            .is_some_and(|t| !t.trim().is_empty())
-            && !self.is_search_ready()
-        {
+        if normalized_term.is_some() && !self.is_search_ready() {
             return Err(anyhow::anyhow!(
                 crate::db::search::SEARCH_INDEX_REBUILDING_ERROR
             ));
         }
-        let (sql, binds) = crate::llm::analytics::compile(&spec, chat_id);
-        let mut q = sqlx::query_as::<_, AnalyticsRow>(&sql);
+        let (sql, binds) =
+            crate::llm::analytics::compile_with_term(&spec, chat_id, normalized_term.as_ref());
+        let mut q = sqlx::query_as::<_, AnalyticsRow>(&sql).persistent(false);
         for b in binds {
             q = match b {
                 Bind::Int(i) => q.bind(i),
@@ -102,12 +112,14 @@ impl Database {
             where_sql.push_str(" AND m.user_id = ?");
         }
 
+        let date_from = spec.date_from.to_rfc3339();
+        let date_to = spec.date_to.to_rfc3339();
         let mut transaction = self.pool.begin().await?;
         let count_sql = format!("SELECT COUNT(*){where_sql}");
         let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql)
             .bind(chat_id)
-            .bind(spec.date_from.to_rfc3339())
-            .bind(spec.date_to.to_rfc3339());
+            .bind(&date_from)
+            .bind(&date_to);
         if let Some(user_id) = spec.user_id {
             count_query = count_query.bind(user_id);
         }
@@ -118,14 +130,14 @@ impl Database {
                 .map_err(|_| anyhow!("topic count query exceeded the time budget"))??;
 
         let select_sql = format!(
-            "SELECT m.id, m.message_id, m.chat_id, m.user_id, m.username, m.text, \
-             m.language, m.date, m.reply_to_message_id, m.asks_ai, m.ai_command, \
+            "SELECT m.message_id, m.chat_id, m.user_id, m.username, m.text, \
+             m.date, m.reply_to_message_id, m.asks_ai, m.ai_command, \
              m.is_synthetic_record{where_sql} ORDER BY m.date DESC, m.message_id DESC LIMIT ?"
         );
         let mut select_query = sqlx::query_as::<_, MessageRow>(&select_sql)
             .bind(chat_id)
-            .bind(spec.date_from.to_rfc3339())
-            .bind(spec.date_to.to_rfc3339());
+            .bind(&date_from)
+            .bind(&date_to);
         if let Some(user_id) = spec.user_id {
             select_query = select_query.bind(user_id);
         }
@@ -147,7 +159,18 @@ impl Database {
     }
 
     pub async fn select_messages(&self, chat_id: i64, limit: i64) -> Result<Vec<MessageRow>> {
-        self.get_last_n_text_messages(chat_id, limit, true).await
+        let mut rows = sqlx::query_as::<_, MessageRow>(
+            "SELECT message_id, chat_id, user_id, username, text, date, reply_to_message_id, asks_ai, ai_command, is_synthetic_record \
+             FROM messages WHERE chat_id = ? AND text IS NOT NULL AND text NOT LIKE '/%' \
+             ORDER BY date DESC LIMIT ?",
+        )
+        .bind(chat_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.reverse();
+        Ok(rows)
     }
 
     pub async fn select_messages_by_user(
@@ -155,25 +178,20 @@ impl Database {
         chat_id: i64,
         user_id: i64,
         limit: i64,
-        exclude_commands: bool,
     ) -> Result<Vec<MessageRow>> {
-        let mut query = String::from(
-            "SELECT id, message_id, chat_id, user_id, username, text, language, date, reply_to_message_id, asks_ai, ai_command, is_synthetic_record \
-             FROM messages WHERE chat_id = ? AND user_id = ? AND text IS NOT NULL",
-        );
-        if exclude_commands {
-            query.push_str(" AND text NOT LIKE '/%'");
-        }
-        query.push_str(" ORDER BY date DESC LIMIT ?");
+        let mut rows = sqlx::query_as::<_, MessageRow>(
+            "SELECT message_id, chat_id, user_id, username, text, date, reply_to_message_id, asks_ai, ai_command, is_synthetic_record \
+             FROM messages WHERE chat_id = ? AND user_id = ? AND text IS NOT NULL AND text NOT LIKE '/%' \
+             ORDER BY date DESC LIMIT ?",
+        )
+        .bind(chat_id)
+        .bind(user_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
 
-        let rows = sqlx::query_as::<_, MessageRow>(&query)
-            .bind(chat_id)
-            .bind(user_id)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
-
-        Ok(rows.into_iter().rev().collect())
+        rows.reverse();
+        Ok(rows)
     }
 
     /// Messages from `message_id` onward, newest `limit` only, in ascending order.
@@ -183,58 +201,19 @@ impl Database {
         message_id: i64,
         limit: i64,
     ) -> Result<Vec<MessageRow>> {
-        self.get_messages_from_id(chat_id, message_id, limit, true)
-            .await
-    }
+        let mut rows = sqlx::query_as::<_, MessageRow>(
+            "SELECT message_id, chat_id, user_id, username, text, date, reply_to_message_id, asks_ai, ai_command, is_synthetic_record \
+             FROM messages WHERE chat_id = ? AND message_id >= ? AND text IS NOT NULL AND text NOT LIKE '/%' \
+             ORDER BY date DESC LIMIT ?",
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .bind(limit.max(1))
+        .fetch_all(&self.pool)
+        .await?;
 
-    async fn get_last_n_text_messages(
-        &self,
-        chat_id: i64,
-        limit: i64,
-        exclude_commands: bool,
-    ) -> Result<Vec<MessageRow>> {
-        let mut query = String::from(
-            "SELECT id, message_id, chat_id, user_id, username, text, language, date, reply_to_message_id, asks_ai, ai_command, is_synthetic_record \
-             FROM messages WHERE chat_id = ? AND text IS NOT NULL",
-        );
-        if exclude_commands {
-            query.push_str(" AND text NOT LIKE '/%'");
-        }
-        query.push_str(" ORDER BY date DESC LIMIT ?");
-
-        let rows = sqlx::query_as::<_, MessageRow>(&query)
-            .bind(chat_id)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
-
-        Ok(rows.into_iter().rev().collect())
-    }
-
-    async fn get_messages_from_id(
-        &self,
-        chat_id: i64,
-        from_message_id: i64,
-        limit: i64,
-        exclude_commands: bool,
-    ) -> Result<Vec<MessageRow>> {
-        let mut query = String::from(
-            "SELECT id, message_id, chat_id, user_id, username, text, language, date, reply_to_message_id, asks_ai, ai_command, is_synthetic_record \
-             FROM messages WHERE chat_id = ? AND message_id >= ? AND text IS NOT NULL",
-        );
-        if exclude_commands {
-            query.push_str(" AND text NOT LIKE '/%'");
-        }
-        query.push_str(" ORDER BY date DESC LIMIT ?");
-
-        let rows = sqlx::query_as::<_, MessageRow>(&query)
-            .bind(chat_id)
-            .bind(from_message_id)
-            .bind(limit.max(1))
-            .fetch_all(&self.pool)
-            .await?;
-
-        Ok(rows.into_iter().rev().collect())
+        rows.reverse();
+        Ok(rows)
     }
 
     /// One parameterized round trip. Results follow requested IDs (including duplicates)
@@ -260,16 +239,17 @@ impl Database {
         query.push_values(message_ids.iter().enumerate(), |mut row, (ordinal, id)| {
             row.push_bind(ordinal as i64).push_bind(*id);
         });
-        query.push("), centers AS (SELECT r.ordinal, m.id, m.message_id FROM requested r JOIN messages m ON m.message_id = r.message_id WHERE m.chat_id = ").push_bind(chat_id).push(" AND m.text IS NOT NULL), neighbors AS (SELECT ordinal, id FROM centers");
+        query.push("), centers AS MATERIALIZED (SELECT r.ordinal, m.id, m.message_id FROM requested r JOIN messages m ON m.message_id = r.message_id WHERE m.chat_id = ").push_bind(chat_id).push(" AND m.text IS NOT NULL), neighbors AS (SELECT ordinal, id FROM centers");
         for (comparison, order, count) in
             [("<", "DESC", context_before), (">", "ASC", context_after)]
         {
             query.push(" UNION ALL SELECT c.ordinal, m.id FROM centers c JOIN messages m ON m.id IN (SELECT n.id FROM messages n WHERE n.chat_id = ").push_bind(chat_id)
                 .push(" AND n.text IS NOT NULL AND n.message_id ").push(comparison).push(" c.message_id ORDER BY n.message_id ").push(order).push(" LIMIT ").push_bind(count.clamp(0, WINDOW_LIMIT_MAX)).push(")");
         }
-        query.push(") SELECT n.ordinal, m.* FROM neighbors n JOIN messages m ON m.id = n.id ORDER BY n.ordinal, m.message_id");
+        query.push(") SELECT n.ordinal, m.message_id, m.chat_id, m.user_id, m.username, m.text, m.date, m.reply_to_message_id, m.asks_ai, m.ai_command, m.is_synthetic_record FROM neighbors n JOIN messages m ON m.id = n.id ORDER BY n.ordinal, m.message_id");
         let rows = query
             .build_query_as::<WindowRow>()
+            .persistent(false)
             .fetch_all(&self.pool)
             .await?;
         let mut windows: Vec<Option<Vec<MessageRow>>> = vec![None; message_ids.len()];

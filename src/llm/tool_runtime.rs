@@ -1499,7 +1499,7 @@ mod tests {
         db.queue_message_insert(insert)
             .await
             .expect("message insert should queue");
-        db.flush_for_test()
+        db.flush_pending_writes()
             .await
             .expect("writer flush acknowledgement");
     }
@@ -1721,7 +1721,7 @@ mod tests {
         db.queue_message_insert(insert)
             .await
             .expect("message insert should queue");
-        db.flush_for_test()
+        db.flush_pending_writes()
             .await
             .expect("writer flush acknowledgement");
     }

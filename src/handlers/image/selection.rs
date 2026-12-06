@@ -12,25 +12,26 @@ pub const IMAGE_MODEL_CALLBACK_PREFIX: &str = "image_model:";
 pub const IMAGE_CODEX_SIZE_CALLBACK_PREFIX: &str = "image_codex_size:";
 pub(super) const IMAGE_DEFAULT_RESOLUTION: &str = "2K";
 pub(super) const IMAGE_ASPECT_RATIO_AUTO_CALLBACK: &str = "auto";
-pub(super) fn build_resolution_keyboard(request_key: &str) -> InlineKeyboardMarkup {
-    let buttons = IMAGE_RESOLUTION_OPTIONS
-        .iter()
-        .map(|res| {
-            InlineKeyboardButton::callback(
-                res.to_string(),
-                format!(
-                    "{}{}|{}",
-                    IMAGE_RESOLUTION_CALLBACK_PREFIX, request_key, res
-                ),
-            )
+fn build_grid_keyboard<'a>(
+    prefix: &str,
+    request_key: &str,
+    items: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> InlineKeyboardMarkup {
+    let buttons = items
+        .into_iter()
+        .map(|(label, value)| {
+            InlineKeyboardButton::callback(label, format!("{prefix}{request_key}|{value}"))
         })
         .collect::<Vec<_>>();
+    InlineKeyboardMarkup::new(buttons.chunks(3).map(<[InlineKeyboardButton]>::to_vec))
+}
 
-    let rows = buttons
-        .chunks(3)
-        .map(|chunk| chunk.to_vec())
-        .collect::<Vec<_>>();
-    InlineKeyboardMarkup::new(rows)
+pub(super) fn build_resolution_keyboard(request_key: &str) -> InlineKeyboardMarkup {
+    build_grid_keyboard(
+        IMAGE_RESOLUTION_CALLBACK_PREFIX,
+        request_key,
+        IMAGE_RESOLUTION_OPTIONS.iter().map(|&res| (res, res)),
+    )
 }
 
 pub(super) fn image_model_callback_data(request_key: &str, model: ImageGenerationModel) -> String {
@@ -50,12 +51,16 @@ pub(super) fn parse_image_generation_model(value: &str) -> Option<ImageGeneratio
 }
 
 pub(super) fn parse_default_image_generation_model(value: &str) -> Option<ImageGenerationModel> {
-    match value.trim().to_lowercase().as_str() {
-        "gemini" => Some(ImageGenerationModel::Gemini),
-        "codex" | "openai-codex" | "openai-codex:selected" => {
-            Some(ImageGenerationModel::CodexGptImage2)
-        }
-        _ => None,
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("gemini") {
+        Some(ImageGenerationModel::Gemini)
+    } else if trimmed.eq_ignore_ascii_case("codex")
+        || trimmed.eq_ignore_ascii_case("openai-codex")
+        || trimmed.eq_ignore_ascii_case("openai-codex:selected")
+    {
+        Some(ImageGenerationModel::CodexGptImage2)
+    } else {
+        None
     }
 }
 
@@ -186,54 +191,25 @@ pub(super) fn build_image_model_keyboard(
 }
 
 pub(super) fn build_aspect_ratio_keyboard(request_key: &str) -> InlineKeyboardMarkup {
-    let mut buttons = vec![InlineKeyboardButton::callback(
-        "Auto",
-        format!(
-            "{}{}|{}",
-            IMAGE_ASPECT_RATIO_CALLBACK_PREFIX, request_key, IMAGE_ASPECT_RATIO_AUTO_CALLBACK
+    build_grid_keyboard(
+        IMAGE_ASPECT_RATIO_CALLBACK_PREFIX,
+        request_key,
+        std::iter::once(("Auto", IMAGE_ASPECT_RATIO_AUTO_CALLBACK)).chain(
+            IMAGE_ASPECT_RATIO_OPTIONS
+                .iter()
+                .map(|&aspect| (aspect, aspect)),
         ),
-    )];
-    buttons.extend(
-        IMAGE_ASPECT_RATIO_OPTIONS
-            .iter()
-            .map(|aspect| {
-                InlineKeyboardButton::callback(
-                    aspect.to_string(),
-                    format!(
-                        "{}{}|{}",
-                        IMAGE_ASPECT_RATIO_CALLBACK_PREFIX, request_key, aspect
-                    ),
-                )
-            })
-            .collect::<Vec<_>>(),
-    );
-
-    let rows = buttons
-        .chunks(3)
-        .map(|chunk| chunk.to_vec())
-        .collect::<Vec<_>>();
-    InlineKeyboardMarkup::new(rows)
+    )
 }
 
 pub(super) fn build_codex_size_keyboard(request_key: &str) -> InlineKeyboardMarkup {
-    let buttons = crate::llm::codex_image::CODEX_IMAGE_SUPPORTED_SIZES
-        .iter()
-        .map(|size| {
-            InlineKeyboardButton::callback(
-                size.to_string(),
-                format!(
-                    "{}{}|{}",
-                    IMAGE_CODEX_SIZE_CALLBACK_PREFIX, request_key, size
-                ),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let rows = buttons
-        .chunks(3)
-        .map(|chunk| chunk.to_vec())
-        .collect::<Vec<_>>();
-    InlineKeyboardMarkup::new(rows)
+    build_grid_keyboard(
+        IMAGE_CODEX_SIZE_CALLBACK_PREFIX,
+        request_key,
+        crate::llm::codex_image::CODEX_IMAGE_SUPPORTED_SIZES
+            .iter()
+            .map(|&size| (size, size)),
+    )
 }
 
 pub(super) fn resolve_image_request_settings(
@@ -284,14 +260,14 @@ pub async fn image_selection_callback(
     let Some((_, payload)) = data.split_once(':') else {
         return Ok(());
     };
-    let Some((key, value)) = payload.split_once('|') else {
+    let Some((request_key, value)) = payload.split_once('|') else {
         return Ok(());
     };
     if value.contains('|') {
         return Ok(());
     }
     let gate = {
-        let entry = state.pending_image_requests.entry(key);
+        let entry = state.pending_image_requests.entry(request_key);
         entry.get().map(|r| r.selection_gate.clone())
     };
     let Some(gate) = gate else {
@@ -300,11 +276,7 @@ pub async fn image_selection_callback(
     let selection_guard = gate.lock().await;
 
     if data.starts_with(IMAGE_MODEL_CALLBACK_PREFIX) {
-        let payload = data.trim_start_matches(IMAGE_MODEL_CALLBACK_PREFIX);
-        let mut parts = payload.split('|');
-        let request_key = parts.next().unwrap_or("");
-        let model_token = parts.next().unwrap_or("");
-        let Some(model) = parse_image_generation_model(model_token) else {
+        let Some(model) = parse_image_generation_model(value) else {
             return Ok(());
         };
         if model == ImageGenerationModel::Gemini && !CONFIG.gemini_api_available() {
@@ -387,11 +359,7 @@ pub async fn image_selection_callback(
     }
 
     if data.starts_with(IMAGE_CODEX_SIZE_CALLBACK_PREFIX) {
-        let payload = data.trim_start_matches(IMAGE_CODEX_SIZE_CALLBACK_PREFIX);
-        let mut parts = payload.split('|');
-        let request_key = parts.next().unwrap_or("");
-        let size = parts.next().unwrap_or("");
-        if !crate::llm::codex_image::is_supported_codex_image_size(size) {
+        if !crate::llm::codex_image::is_supported_codex_image_size(value) {
             return Ok(());
         }
 
@@ -411,7 +379,7 @@ pub async fn image_selection_callback(
                 }
                 Some(request) => {
                     request.model = Some(ImageGenerationModel::CodexGptImage2);
-                    request.codex_size = Some(size.to_string());
+                    request.codex_size = Some(value.to_string());
                 }
                 None => {}
             }
@@ -425,11 +393,7 @@ pub async fn image_selection_callback(
     }
 
     if data.starts_with(IMAGE_RESOLUTION_CALLBACK_PREFIX) {
-        let payload = data.trim_start_matches(IMAGE_RESOLUTION_CALLBACK_PREFIX);
-        let mut parts = payload.split('|');
-        let request_key = parts.next().unwrap_or("");
-        let resolution = parts.next().unwrap_or("");
-        if !IMAGE_RESOLUTION_OPTIONS.contains(&resolution) {
+        if !IMAGE_RESOLUTION_OPTIONS.contains(&value) {
             return Ok(());
         }
 
@@ -443,7 +407,7 @@ pub async fn image_selection_callback(
             ) {
                 return Ok(());
             }
-            request.resolution = Some(resolution.to_string());
+            request.resolution = Some(value.to_string());
             request.stage = ImageSelectionStage::AspectRatio;
             request.deadline = tokio::time::Instant::now()
                 + Duration::from_secs(CONFIG.limits.model_selection_timeout);
@@ -457,7 +421,7 @@ pub async fn image_selection_callback(
                 message.id(),
                 format!(
                     "Resolution set to {}. Choose an aspect ratio, or Auto to let the model decide.",
-                    resolution
+                    value
                 ),
             )
             .reply_markup(build_aspect_ratio_keyboard(request_key))
@@ -467,12 +431,7 @@ pub async fn image_selection_callback(
     }
 
     if data.starts_with(IMAGE_ASPECT_RATIO_CALLBACK_PREFIX) {
-        let payload = data.trim_start_matches(IMAGE_ASPECT_RATIO_CALLBACK_PREFIX);
-        let mut parts = payload.split('|');
-        let request_key = parts.next().unwrap_or("");
-        let aspect = parts.next().unwrap_or("");
-        if aspect != IMAGE_ASPECT_RATIO_AUTO_CALLBACK
-            && !IMAGE_ASPECT_RATIO_OPTIONS.contains(&aspect)
+        if value != IMAGE_ASPECT_RATIO_AUTO_CALLBACK && !IMAGE_ASPECT_RATIO_OPTIONS.contains(&value)
         {
             return Ok(());
         }
@@ -492,10 +451,10 @@ pub async fn image_selection_callback(
                     return Ok(())
                 }
                 Some(request) => {
-                    request.aspect_ratio = if aspect == IMAGE_ASPECT_RATIO_AUTO_CALLBACK {
+                    request.aspect_ratio = if value == IMAGE_ASPECT_RATIO_AUTO_CALLBACK {
                         None
                     } else {
-                        Some(aspect.to_string())
+                        Some(value.to_string())
                     };
                 }
                 None => {}
@@ -503,10 +462,10 @@ pub async fn image_selection_callback(
             entry.take()
         };
 
-        let selected_aspect = if aspect == IMAGE_ASPECT_RATIO_AUTO_CALLBACK {
+        let selected_aspect = if value == IMAGE_ASPECT_RATIO_AUTO_CALLBACK {
             None
         } else {
-            Some(aspect)
+            Some(value)
         };
         if let Some(request) = ready_request {
             drop(selection_guard);

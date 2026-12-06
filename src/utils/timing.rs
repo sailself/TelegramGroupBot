@@ -36,19 +36,26 @@ const COMMAND_TEXT_EXCERPT_MAX_CHARS: usize = 300;
 
 /// Single-line excerpt of the command text for the timing log.
 fn command_text_excerpt(text: &str) -> String {
-    let flattened = text.replace('\n', " ");
-    truncate_to_chars(&flattened, COMMAND_TEXT_EXCERPT_MAX_CHARS).to_string()
+    let truncated = truncate_to_chars(text, COMMAND_TEXT_EXCERPT_MAX_CHARS);
+    if !truncated.contains('\n') {
+        return truncated.to_string();
+    }
+    let mut flattened = String::with_capacity(truncated.len());
+    for ch in truncated.chars() {
+        flattened.push(if ch == '\n' { ' ' } else { ch });
+    }
+    flattened
 }
 
 impl CommandTimer {
     /// Start a timer for `command` from already-extracted message identity.
-    pub fn new(
+    fn new(
         command: &str,
         chat_id: Option<i64>,
         user_id: Option<i64>,
         username: Option<String>,
         message_id: Option<i64>,
-        text: Option<String>,
+        text: Option<&str>,
     ) -> Self {
         CommandTimer {
             command: command.to_string(),
@@ -56,7 +63,7 @@ impl CommandTimer {
             user_id,
             username,
             message_id,
-            text: text.as_deref().map(command_text_excerpt),
+            text: text.map(command_text_excerpt),
             started_at: Utc::now(),
             started_perf: Instant::now(),
             status: "success".to_string(),
@@ -73,16 +80,13 @@ impl CommandTimer {
             user.and_then(|u| i64::try_from(u.id.0).ok()),
             user.and_then(|u| u.username.clone()),
             Some(message.id.0 as i64),
-            message
-                .text()
-                .or_else(|| message.caption())
-                .map(str::to_string),
+            message.text().or_else(|| message.caption()),
         )
     }
 
     /// Emitted as structured fields (not a key=value message string) so the
     /// JSON timing layer yields queryable columns.
-    pub fn log_received(&self) {
+    fn log_received(&self) {
         info!(
             target: "bot.timing",
             event = "command_received",
@@ -96,12 +100,12 @@ impl CommandTimer {
         );
     }
 
-    pub fn mark_status(&mut self, status: &str, detail: Option<String>) {
+    fn mark_status(&mut self, status: &str, detail: Option<String>) {
         self.status = status.to_string();
         self.detail = detail;
     }
 
-    pub fn log_completed(&mut self) {
+    fn log_completed(&mut self) {
         if self.completed {
             return;
         }
@@ -164,7 +168,7 @@ mod tests {
                 Some(7),
                 Some("alice".to_string()),
                 Some(99),
-                Some("/q hi".to_string()),
+                Some("/q hi"),
             );
             timer.log_received();
             complete_command_timer(&mut timer, "success", Some("cached".to_string()));

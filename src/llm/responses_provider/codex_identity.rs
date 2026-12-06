@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use tracing::warn;
 
 use crate::config::{ThirdPartyModelConfig, ThirdPartyProvider};
-use crate::llm::runtime_models::{codex_model_record_for_request, CodexSelectedModelRecord};
+use crate::llm::runtime_models::CodexSelectedModelRecord;
 
 /// Who a Codex request is sent as and how it reasons, resolved once per turn
 /// from the active login and the catalog. Every request of the turn (tool-loop
@@ -36,33 +36,6 @@ impl CodexRequestIdentity {
         Self::resolve_with(model_config, record, None, &account_id, reasoning_override).map(Some)
     }
 
-    /// Resolve against the active login. `explicit_record` is the catalog
-    /// record for an explicit Codex slug the caller already resolved (the
-    /// Quick path); it must name this model and belong to the active account.
-    /// Non-Codex providers have no identity.
-    pub(crate) fn resolve(
-        model_config: &ThirdPartyModelConfig,
-        explicit_record: Option<&CodexSelectedModelRecord>,
-        reasoning_override: Option<&str>,
-    ) -> Result<Option<Self>> {
-        if model_config.provider != ThirdPartyProvider::OpenAICodex {
-            return Ok(None);
-        }
-        let account_id = crate::llm::runtime_models::current_codex_account_id()
-            .ok_or_else(|| anyhow!("Codex auth token does not include a ChatGPT account id"))?;
-        let selected_record = codex_model_record_for_request(model_config)?;
-        Self::resolve_with(
-            model_config,
-            explicit_record,
-            selected_record.as_ref(),
-            &account_id,
-            reasoning_override,
-        )
-        .map(Some)
-    }
-
-    /// The pure half of [`Self::resolve`]: `selected_record` is the record
-    /// behind the `openai-codex:selected` alias when this request uses it.
     pub(super) fn resolve_with(
         model_config: &ThirdPartyModelConfig,
         explicit_record: Option<&CodexSelectedModelRecord>,

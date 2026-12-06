@@ -1,6 +1,6 @@
 //! Staged full-text search retrieval and the background FTS rebuild.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -11,8 +11,9 @@ use crate::db::database::Database;
 use crate::db::models::ChatSearchHit;
 use crate::db::schema::set_search_schema_version;
 use crate::db::search::{
-    clean_text_for_display, normalize_message_document, normalize_search_query, SearchMatchStage,
-    SearchProvenance, CURRENT_SEARCH_SCHEMA_VERSION, SEARCH_INDEX_REBUILDING_ERROR,
+    build_and_match_expression, clean_text_for_display, normalize_message_document,
+    normalize_search_query, SearchMatchStage, SearchProvenance, CURRENT_SEARCH_SCHEMA_VERSION,
+    SEARCH_INDEX_REBUILDING_ERROR,
 };
 use crate::utils::telegram::build_message_link;
 use anyhow::{anyhow, Result};
@@ -24,22 +25,26 @@ const SEARCH_OFFSET_MAX: i64 = 250;
 pub(super) const WINDOW_LIMIT_MAX: i64 = 5;
 const SNIPPET_LIMIT: usize = 140;
 const SEARCH_REBUILD_BATCH_SIZE: i64 = 5_000;
+const SEARCH_REBUILD_TX_CHUNK_SIZE: usize = 500;
 
 #[derive(Debug, Clone, FromRow)]
 struct SearchRow {
-    id: i64,
     message_id: i64,
     chat_id: i64,
     user_id: Option<i64>,
     username: Option<String>,
     text: Option<String>,
-    language: Option<String>,
     date: chrono::DateTime<chrono::Utc>,
-    reply_to_message_id: Option<i64>,
     asks_ai: bool,
     ai_command: Option<String>,
     is_synthetic_record: bool,
     score: f64,
+}
+
+struct PendingHit {
+    row: SearchRow,
+    text: String,
+    match_stage: SearchMatchStage,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -51,11 +56,6 @@ struct RebuildRow {
     ai_command: Option<String>,
     is_command: bool,
     is_synthetic_record: bool,
-}
-
-#[derive(Debug, Clone)]
-struct StageHit {
-    hit: ChatSearchHit,
 }
 
 fn snippet_matcher(terms: &[String]) -> Option<regex::Regex> {
@@ -129,72 +129,86 @@ impl Database {
 
         let limit = limit.clamp(1, SEARCH_LIMIT_MAX);
         let offset = offset.clamp(0, SEARCH_OFFSET_MAX) as usize;
-        let stage_limit = (limit * 2).max(offset as i64 + limit);
-        let matcher = snippet_matcher(&query_spec.snippet_terms);
-        let mut merged = BTreeMap::new();
+        let needed = offset + limit as usize;
+        let stage_limit = (limit * 2).max(needed as i64);
+        let mut merged = HashMap::new();
 
         if let Some(stage_query) = build_phrase_stage_query(&query_spec) {
             for hit in self
-                .fetch_stage_hits(
-                    chat_id,
-                    stage_limit,
-                    &stage_query,
-                    SearchMatchStage::Phrase,
-                    matcher.as_ref(),
-                )
+                .fetch_stage_hits(chat_id, stage_limit, &stage_query, SearchMatchStage::Phrase)
                 .await?
             {
                 insert_stage_hit(&mut merged, hit);
             }
         }
 
-        if let Some(stage_query) = build_and_stage_query(&query_spec) {
-            for hit in self
-                .fetch_stage_hits(
-                    chat_id,
-                    stage_limit,
-                    &stage_query,
-                    SearchMatchStage::And,
-                    matcher.as_ref(),
-                )
-                .await?
-            {
-                insert_stage_hit(&mut merged, hit);
+        if merged.len() < needed {
+            if let Some(stage_query) = build_and_match_expression(&query_spec) {
+                for hit in self
+                    .fetch_stage_hits(chat_id, stage_limit, &stage_query, SearchMatchStage::And)
+                    .await?
+                {
+                    insert_stage_hit(&mut merged, hit);
+                }
             }
         }
 
-        if let Some(stage_query) = build_or_prefix_stage_query(&query_spec) {
-            for hit in self
-                .fetch_stage_hits(
-                    chat_id,
-                    stage_limit,
-                    &stage_query,
-                    SearchMatchStage::OrPrefix,
-                    matcher.as_ref(),
-                )
-                .await?
-            {
-                insert_stage_hit(&mut merged, hit);
+        if merged.len() < needed {
+            if let Some(stage_query) = build_or_prefix_stage_query(&query_spec) {
+                for hit in self
+                    .fetch_stage_hits(
+                        chat_id,
+                        stage_limit,
+                        &stage_query,
+                        SearchMatchStage::OrPrefix,
+                    )
+                    .await?
+                {
+                    insert_stage_hit(&mut merged, hit);
+                }
             }
         }
 
-        let mut hits = merged
-            .into_values()
-            .map(|stage_hit| stage_hit.hit)
-            .collect::<Vec<_>>();
-        hits.sort_by(|left, right| {
+        let mut pending = merged.into_values().collect::<Vec<_>>();
+        pending.sort_by(|left, right| {
             left.match_stage
                 .cmp(&right.match_stage)
                 .then_with(|| {
-                    left.score
-                        .partial_cmp(&right.score)
+                    left.row
+                        .score
+                        .partial_cmp(&right.row.score)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .then_with(|| right.date.cmp(&left.date))
-                .then_with(|| right.message_id.cmp(&left.message_id))
+                .then_with(|| right.row.date.cmp(&left.row.date))
+                .then_with(|| right.row.message_id.cmp(&left.row.message_id))
         });
 
-        Ok(hits.into_iter().skip(offset).take(limit as usize).collect())
+        let matcher = snippet_matcher(&query_spec.semantic_tokens);
+        Ok(pending
+            .into_iter()
+            .skip(offset)
+            .take(limit as usize)
+            .map(|hit| {
+                let snippet_source = clean_text_for_display(&hit.text, hit.row.is_synthetic_record);
+                let snippet = build_snippet(&snippet_source, matcher.as_ref());
+                let link = build_message_link(hit.row.chat_id, hit.row.message_id);
+                ChatSearchHit {
+                    message_id: hit.row.message_id,
+                    chat_id: hit.row.chat_id,
+                    user_id: hit.row.user_id,
+                    username: hit.row.username,
+                    text: hit.text,
+                    date: hit.row.date,
+                    snippet,
+                    link,
+                    score: hit.row.score,
+                    asks_ai: hit.row.asks_ai,
+                    ai_command: hit.row.ai_command,
+                    is_synthetic_record: hit.row.is_synthetic_record,
+                    match_stage: hit.match_stage,
+                }
+            })
+            .collect())
     }
 
     async fn fetch_stage_hits(
@@ -203,19 +217,15 @@ impl Database {
         limit: i64,
         stage_query: &str,
         match_stage: SearchMatchStage,
-        matcher: Option<&regex::Regex>,
-    ) -> Result<Vec<StageHit>> {
+    ) -> Result<Vec<PendingHit>> {
         let rows = sqlx::query_as::<_, SearchRow>(
             "SELECT \
-                 m.id, \
                  m.message_id, \
                  m.chat_id, \
                  m.user_id, \
                  m.username, \
                  m.text, \
-                 m.language, \
                  m.date, \
-                 m.reply_to_message_id, \
                  m.asks_ai, \
                  m.ai_command, \
                  m.is_synthetic_record, \
@@ -237,52 +247,36 @@ impl Database {
 
         Ok(rows
             .into_iter()
-            .filter_map(|row| {
-                let _ = row.id;
-                let text = row.text.unwrap_or_default();
+            .filter_map(|mut row| {
+                let text = row.text.take().unwrap_or_default();
                 if text.trim().is_empty() {
                     return None;
                 }
-                let snippet_source = clean_text_for_display(&text, row.is_synthetic_record);
-                Some(StageHit {
-                    hit: ChatSearchHit {
-                        message_id: row.message_id,
-                        chat_id: row.chat_id,
-                        user_id: row.user_id,
-                        username: row.username,
-                        text,
-                        language: row.language,
-                        date: row.date,
-                        reply_to_message_id: row.reply_to_message_id,
-                        snippet: build_snippet(&snippet_source, matcher),
-                        link: build_message_link(row.chat_id, row.message_id),
-                        score: row.score,
-                        asks_ai: row.asks_ai,
-                        ai_command: row.ai_command,
-                        is_synthetic_record: row.is_synthetic_record,
-                        match_stage,
-                    },
+                Some(PendingHit {
+                    row,
+                    text,
+                    match_stage,
                 })
             })
             .collect())
     }
 }
 
-fn insert_stage_hit(merged: &mut BTreeMap<i64, StageHit>, stage_hit: StageHit) {
-    let message_id = stage_hit.hit.message_id;
-    match merged.get(&message_id) {
-        None => {
-            merged.insert(message_id, stage_hit);
+fn insert_stage_hit(merged: &mut HashMap<i64, PendingHit>, hit: PendingHit) {
+    use std::collections::hash_map::Entry;
+    match merged.entry(hit.row.message_id) {
+        Entry::Vacant(slot) => {
+            slot.insert(hit);
         }
-        Some(existing) => {
-            let should_replace = stage_hit.hit.match_stage < existing.hit.match_stage
-                || (stage_hit.hit.match_stage == existing.hit.match_stage
-                    && stage_hit.hit.score < existing.hit.score)
-                || (stage_hit.hit.match_stage == existing.hit.match_stage
-                    && (stage_hit.hit.score - existing.hit.score).abs() < f64::EPSILON
-                    && stage_hit.hit.date > existing.hit.date);
+        Entry::Occupied(mut slot) => {
+            let existing = slot.get();
+            let should_replace = hit.match_stage < existing.match_stage
+                || (hit.match_stage == existing.match_stage && hit.row.score < existing.row.score)
+                || (hit.match_stage == existing.match_stage
+                    && (hit.row.score - existing.row.score).abs() < f64::EPSILON
+                    && hit.row.date > existing.row.date);
             if should_replace {
-                merged.insert(message_id, stage_hit);
+                slot.insert(hit);
             }
         }
     }
@@ -298,10 +292,6 @@ fn build_phrase_stage_query(query_spec: &crate::db::search::SearchQuery) -> Opti
         .map(|phrase| phrase.trim())
         .filter(|phrase| !phrase.is_empty())
         .map(|phrase| format!("search_text : \"{}\"", phrase.replace('"', "\"\"")))
-}
-
-fn build_and_stage_query(query_spec: &crate::db::search::SearchQuery) -> Option<String> {
-    crate::db::search::build_and_match_expression(query_spec)
 }
 
 fn build_or_prefix_stage_query(query_spec: &crate::db::search::SearchQuery) -> Option<String> {
@@ -368,12 +358,13 @@ async fn rebuild_search_index(pool: SqlitePool, search_ready: Arc<AtomicBool>) -
             Ok(None) => {
                 // Include finalization in the retry boundary too.
                 let finish = async {
-                    if count_pending_search_rows(&pool).await? != 0 {
+                    if has_pending_search_rows(&pool).await? {
                         return Ok(false);
                     }
                     sqlx::query(
                         "INSERT INTO messages_fts(messages_fts, rank) VALUES('integrity-check', 1)",
                     )
+                    .persistent(false)
                     .execute(&pool)
                     .await?;
                     set_search_schema_version(&pool, CURRENT_SEARCH_SCHEMA_VERSION).await?;
@@ -429,54 +420,71 @@ async fn rebuild_search_batch(
     let Some(last_id) = rows.last().map(|row| row.id) else {
         return Ok(None);
     };
-    // CPU normalization happens outside the write transaction.
-    let documents = rows
-        .into_iter()
-        .map(|row| {
-            let explicit = SearchProvenance {
-                asks_ai: row.asks_ai,
-                ai_command: row.ai_command,
-                is_command: row.is_command,
-                is_synthetic_record: row.is_synthetic_record,
-            };
-            (
-                row.id,
-                normalize_message_document(row.chat_id, row.text.as_deref(), None, &explicit),
-            )
-        })
-        .collect::<Vec<_>>();
-    write_search_documents(pool, documents).await?;
+    // Offload CPU normalization to a blocking worker thread outside any write transaction.
+    let documents = tokio::task::spawn_blocking(move || {
+        rows.into_iter()
+            .map(|row| {
+                let explicit = SearchProvenance {
+                    asks_ai: row.asks_ai,
+                    ai_command: row.ai_command,
+                    is_command: row.is_command,
+                    is_synthetic_record: row.is_synthetic_record,
+                };
+                (
+                    row.id,
+                    normalize_message_document(row.chat_id, row.text.as_deref(), None, &explicit),
+                )
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|err| anyhow!("search normalization task panicked: {err}"))?;
+    write_search_documents(pool, &documents).await?;
     Ok(Some(last_id))
 }
 
 async fn write_search_documents(
     pool: &SqlitePool,
-    documents: Vec<(i64, crate::db::search::SearchDocument)>,
+    documents: &[(i64, crate::db::search::SearchDocument)],
 ) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    for (id, document) in documents {
-        sqlx::query(
-            "UPDATE messages SET search_text = ?, search_tags = ?, search_version = ?, \
-            asks_ai = ?, ai_command = ?, is_command = ?, is_synthetic_record = ? \
-            WHERE id = ? AND search_version != ?",
-        )
-        .bind(document.search_text)
-        .bind(document.search_tags)
-        .bind(CURRENT_SEARCH_SCHEMA_VERSION)
-        .bind(document.provenance.asks_ai)
-        .bind(document.provenance.ai_command)
-        .bind(document.provenance.is_command)
-        .bind(document.provenance.is_synthetic_record)
-        .bind(id)
-        .bind(CURRENT_SEARCH_SCHEMA_VERSION)
-        .execute(&mut *tx)
-        .await?;
+    for chunk in documents.chunks(SEARCH_REBUILD_TX_CHUNK_SIZE) {
+        let mut tx = pool.begin().await?;
+        for (id, document) in chunk {
+            sqlx::query(
+                "UPDATE messages SET search_text = ?, search_tags = ?, search_version = ?, \
+                asks_ai = ?, ai_command = ?, is_command = ?, is_synthetic_record = ? \
+                WHERE id = ? AND search_version != ?",
+            )
+            .persistent(false)
+            .bind(document.search_text.as_deref())
+            .bind(document.search_tags.as_deref())
+            .bind(CURRENT_SEARCH_SCHEMA_VERSION)
+            .bind(document.provenance.asks_ai)
+            .bind(document.provenance.ai_command.as_deref())
+            .bind(document.provenance.is_command)
+            .bind(document.provenance.is_synthetic_record)
+            .bind(id)
+            .bind(CURRENT_SEARCH_SCHEMA_VERSION)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
     }
-    tx.commit().await?;
     Ok(())
 }
 
-pub(super) async fn count_pending_search_rows(pool: &SqlitePool) -> Result<i64> {
+pub(super) async fn has_pending_search_rows(pool: &SqlitePool) -> Result<bool> {
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE search_version != ? LIMIT 1)",
+    )
+    .bind(CURRENT_SEARCH_SCHEMA_VERSION)
+    .fetch_one(pool)
+    .await?;
+    Ok(pending != 0)
+}
+
+#[cfg(test)]
+async fn count_pending_search_rows(pool: &SqlitePool) -> Result<i64> {
     sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE search_version != ?")
         .bind(CURRENT_SEARCH_SCHEMA_VERSION)
         .fetch_one(pool)
@@ -821,6 +829,7 @@ mod migration_regressions {
         );
         // A missing index must rebuild even rows stamped as current.
         sqlx::query("DROP TABLE messages_fts")
+            .persistent(false)
             .execute(db.pool())
             .await
             .unwrap();
@@ -885,7 +894,7 @@ mod writer_race_tests {
         // The normal writer has committed between our snapshot and batch write.
         sqlx::query("UPDATE messages SET text = 'new text', search_text = 'new indexed text', search_version = ?")
             .bind(CURRENT_SEARCH_SCHEMA_VERSION).execute(db.pool()).await.unwrap();
-        write_search_documents(db.pool(), vec![(id, stale)])
+        write_search_documents(db.pool(), &[(id, stale)])
             .await
             .unwrap();
         let indexed: String = sqlx::query_scalar("SELECT search_text FROM messages")
@@ -946,7 +955,7 @@ mod lock_recovery_tests {
         let ((result, events), ()) = tokio::join!(run, release);
         result.unwrap();
         assert!(db.is_search_ready());
-        assert_eq!(count_pending_search_rows(db.pool()).await.unwrap(), 0);
+        assert!(!has_pending_search_rows(db.pool()).await.unwrap());
         assert!(serde_json::to_string(&events)
             .unwrap()
             .contains("retrying batch"));
@@ -1046,6 +1055,7 @@ mod performance_measurement {
         };
         let plan = sqlx::query("EXPLAIN QUERY PLAN SELECT m.message_id FROM messages_fts JOIN messages m ON m.id=messages_fts.rowid WHERE m.chat_id=? AND messages_fts MATCH ? ORDER BY bm25(messages_fts,1.0,0.2),m.date DESC,m.message_id DESC LIMIT 60").bind(-1001_i64).bind(expression).fetch_all(db.pool()).await.unwrap().iter().map(|row| row.get::<String,_>("detail")).collect::<Vec<_>>();
         sqlx::query("DROP TABLE messages_fts")
+            .persistent(false)
             .execute(db.pool())
             .await
             .unwrap();

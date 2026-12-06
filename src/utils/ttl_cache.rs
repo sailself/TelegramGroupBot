@@ -55,8 +55,19 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.prune_expired();
-        self.entries.get(key).map(|entry| entry.value.clone())
+        if !self.is_enabled() {
+            return None;
+        }
+        let fresh = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.stored_at.elapsed() < self.ttl);
+        if fresh {
+            self.entries.get(key).map(|entry| entry.value.clone())
+        } else {
+            self.entries.remove(key);
+            None
+        }
     }
 
     /// Store `value` under `key`, replacing any previous entry and making
@@ -81,12 +92,25 @@ where
 
     fn prune_expired(&mut self) {
         let ttl = self.ttl;
+        let now = Instant::now();
         self.entries
-            .retain(|_, entry| entry.stored_at.elapsed() < ttl);
+            .retain(|_, entry| now.saturating_duration_since(entry.stored_at) < ttl);
     }
 
     fn evict_oldest_beyond_capacity(&mut self) {
         if self.entries.len() <= self.max_entries {
+            return;
+        }
+        let remove_count = self.entries.len() - self.max_entries;
+        if remove_count == 1 {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.sequence)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
             return;
         }
         let mut ordered = self
@@ -95,7 +119,6 @@ where
             .map(|(key, entry)| (key.clone(), entry.sequence))
             .collect::<Vec<_>>();
         ordered.sort_by_key(|(_, sequence)| *sequence);
-        let remove_count = self.entries.len() - self.max_entries;
         for (key, _) in ordered.into_iter().take(remove_count) {
             self.entries.remove(&key);
         }

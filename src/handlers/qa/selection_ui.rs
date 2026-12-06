@@ -7,7 +7,7 @@ use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
 use tracing::error;
 
 use crate::config::{ThirdPartyModelConfig, CONFIG};
-use crate::llm::media::summarize_media_files;
+use crate::llm::media::{summarize_media_files, MediaSummary};
 use crate::llm::text_model::{
     resolve_exact_model_identifier_with_models, ModelRequestCapabilities, MODEL_GEMINI,
 };
@@ -97,7 +97,7 @@ where
         return PendingQRequestCallbackAction::Missing;
     };
 
-    if request.original_user_id != query_user_id {
+    if request.user_id != query_user_id {
         return PendingQRequestCallbackAction::Ignored;
     }
 
@@ -244,6 +244,44 @@ pub(super) async fn process_timed_out_q_request_with_default_model(
     }
 }
 
+pub(super) fn build_qa_processing_message(
+    mode: QaCommandMode,
+    display_name: &str,
+    media_summary: &MediaSummary,
+    twitter_source_count: usize,
+    youtube_video_count: usize,
+) -> String {
+    if mode == QaCommandMode::ChatSearch {
+        format!("Searching this chat with {display_name}...")
+    } else if media_summary.videos > 0 {
+        format!("Analyzing video and processing your question with {display_name}...")
+    } else if media_summary.audios > 0 {
+        format!("Analyzing audio and processing your question with {display_name}...")
+    } else if media_summary.images > 0 {
+        format!(
+            "Analyzing {} image(s) and processing your question with {display_name}...",
+            media_summary.images
+        )
+    } else if media_summary.documents > 0 {
+        format!(
+            "Analyzing {} document(s) and processing your question with {display_name}...",
+            media_summary.documents
+        )
+    } else if twitter_source_count > 0 {
+        format!(
+            "Analyzing {} Twitter post(s) and processing your question with {display_name}...",
+            twitter_source_count
+        )
+    } else if youtube_video_count > 0 {
+        format!(
+            "Analyzing {} YouTube video(s) and processing your question with {display_name}...",
+            youtube_video_count
+        )
+    } else {
+        format!("Processing your question with {display_name}...")
+    }
+}
+
 pub async fn model_selection_callback(
     bot: Bot,
     state: AppState,
@@ -322,36 +360,13 @@ pub async fn model_selection_callback(
     let youtube_video_count =
         youtube_video_count_for_model(request.gemini_youtube.as_ref(), &model);
 
-    let processing_text = if request.mode == QaCommandMode::ChatSearch {
-        format!("Searching this chat with {}...", display_name)
-    } else if summary.videos > 0 {
-        format!(
-            "Analyzing video and processing your question with {}...",
-            display_name
-        )
-    } else if summary.audios > 0 {
-        format!(
-            "Analyzing audio and processing your question with {}...",
-            display_name
-        )
-    } else if summary.images > 0 {
-        format!(
-            "Analyzing {} image(s) and processing your question with {}...",
-            summary.images, display_name
-        )
-    } else if summary.documents > 0 {
-        format!(
-            "Analyzing {} document(s) and processing your question with {}...",
-            summary.documents, display_name
-        )
-    } else if youtube_video_count > 0 {
-        format!(
-            "Analyzing {} YouTube video(s) and processing your question with {}...",
-            youtube_video_count, display_name
-        )
-    } else {
-        format!("Processing your question with {}...", display_name)
-    };
+    let processing_text = build_qa_processing_message(
+        request.mode,
+        &display_name,
+        &summary,
+        0,
+        youtube_video_count,
+    );
 
     bot.edit_message_text(message.chat().id, message.id(), processing_text)
         .reply_markup(InlineKeyboardMarkup::new(

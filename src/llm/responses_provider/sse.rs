@@ -1,10 +1,18 @@
 //! SSE parsing for the Responses API's streaming transport.
 
+use std::borrow::Cow;
 use std::fmt;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::llm::transport::sse::parse_sse_data_events;
+use crate::llm::transport::sse::for_each_sse_data_payload;
+
+#[derive(Deserialize)]
+struct SseEventHeader<'a> {
+    #[serde(rename = "type", borrow)]
+    event_type: Option<Cow<'a, str>>,
+}
 
 #[derive(Debug)]
 pub(super) enum SseParseError {
@@ -54,48 +62,83 @@ fn classify_incomplete_reason(value: Option<&str>) -> &'static str {
 /// A chunked SSE stream whose terminator was cut after a full
 /// `response.completed` event is semantically complete; retrying it would
 /// only repeat the turn.
-pub(super) fn interrupted_body_is_complete_sse(partial: &[u8]) -> bool {
+pub(super) fn parse_completed_interrupted_sse(partial: &[u8]) -> Option<Value> {
     std::str::from_utf8(partial)
         .ok()
-        .is_some_and(|body| parse_sse_responses_body(body).is_ok())
+        .and_then(|body| parse_sse_responses_body(body).ok())
+}
+
+#[cfg(test)]
+pub(super) fn interrupted_body_is_complete_sse(partial: &[u8]) -> bool {
+    parse_completed_interrupted_sse(partial).is_some()
 }
 
 pub(super) fn parse_sse_responses_body(body: &str) -> std::result::Result<Value, SseParseError> {
-    let events = parse_sse_data_events(body).map_err(|err| SseParseError::InvalidPayload {
-        bytes: err.bytes,
-        source: err.source,
-    })?;
-
     let mut output_items: Vec<Value> = Vec::new();
     let mut response_id: Option<String> = None;
     let mut usage: Option<Value> = None;
     let mut completed = false;
+    let mut terminal_error: Option<SseParseError> = None;
 
-    for value in events {
+    for_each_sse_data_payload(body, |trimmed| {
+        if terminal_error.is_some() {
+            return Ok(());
+        }
+        let header = serde_json::from_str::<SseEventHeader<'_>>(trimmed).map_err(|source| {
+            crate::llm::transport::sse::SseDecodeError {
+                bytes: trimmed.len(),
+                source,
+            }
+        })?;
+        let keep_event = match header.event_type.as_deref() {
+            Some(
+                "response.output_item.done"
+                | "response.completed"
+                | "response.incomplete"
+                | "response.failed"
+                | "error",
+            ) => true,
+            Some("response.created") | None => response_id.is_none(),
+            Some(_) => false,
+        };
+        if !keep_event {
+            return Ok(());
+        }
+        let mut value = serde_json::from_str::<Value>(trimmed).map_err(|source| {
+            crate::llm::transport::sse::SseDecodeError {
+                bytes: trimmed.len(),
+                source,
+            }
+        })?;
         if response_id.is_none() {
             response_id = value
                 .pointer("/response/id")
                 .and_then(|value| value.as_str())
                 .map(str::to_string);
         }
-        match value.get("type").and_then(|value| value.as_str()) {
+        match header.event_type.as_deref() {
             Some("response.output_item.done") => {
-                if let Some(item) = value.get("item").cloned() {
+                if let Some(item) = value
+                    .get_mut("item")
+                    .map(Value::take)
+                    .filter(|v| !v.is_null())
+                {
                     output_items.push(item);
                 }
             }
             Some("response.completed") => {
                 completed = true;
                 if usage.is_none() {
-                    usage = value.pointer("/response/usage").cloned();
+                    usage = value
+                        .pointer_mut("/response/usage")
+                        .map(Value::take)
+                        .filter(|v| !v.is_null());
                 }
                 if output_items.is_empty() {
-                    if let Some(items) = value
-                        .get("response")
-                        .and_then(|response| response.get("output"))
-                        .and_then(|items| items.as_array())
+                    if let Some(Value::Array(items)) =
+                        value.pointer_mut("/response/output").map(Value::take)
                     {
-                        output_items.extend(items.iter().cloned());
+                        output_items = items;
                     }
                 }
             }
@@ -103,7 +146,7 @@ pub(super) fn parse_sse_responses_body(body: &str) -> std::result::Result<Value,
                 let reason = value
                     .pointer("/response/incomplete_details/reason")
                     .and_then(|value| value.as_str());
-                return Err(SseParseError::Incomplete(
+                terminal_error = Some(SseParseError::Incomplete(
                     classify_incomplete_reason(reason).to_string(),
                 ));
             }
@@ -117,7 +160,7 @@ pub(super) fn parse_sse_responses_body(body: &str) -> std::result::Result<Value,
                             .and_then(|value| value.as_str())
                     })
                     .is_some();
-                return Err(SseParseError::Failed(format!(
+                terminal_error = Some(SseParseError::Failed(format!(
                     "response_failed(message_present={message_present})"
                 )));
             }
@@ -127,14 +170,22 @@ pub(super) fn parse_sse_responses_body(body: &str) -> std::result::Result<Value,
                     .and_then(|value| value.as_str())
                     .or_else(|| value.get("message").and_then(|value| value.as_str()))
                     .is_some();
-                return Err(SseParseError::Failed(format!(
+                terminal_error = Some(SseParseError::Failed(format!(
                     "error_event(message_present={message_present})"
                 )));
             }
             _ => {}
         }
-    }
+        Ok(())
+    })
+    .map_err(|err| SseParseError::InvalidPayload {
+        bytes: err.bytes,
+        source: err.source,
+    })?;
 
+    if let Some(err) = terminal_error {
+        return Err(err);
+    }
     if !completed {
         return Err(SseParseError::MissingCompletion);
     }
@@ -146,12 +197,16 @@ pub(super) fn parse_sse_responses_body(body: &str) -> std::result::Result<Value,
     }))
 }
 
-pub(super) fn extract_response_output_items(response: &Value) -> Vec<Value> {
+pub(super) fn response_output_items_slice(response: &Value) -> &[Value] {
     response
         .get("output")
-        .and_then(|value| value.as_array())
-        .cloned()
-        .unwrap_or_default()
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+pub(super) fn extract_response_output_items(response: &Value) -> Vec<Value> {
+    response_output_items_slice(response).to_vec()
 }
 
 pub(super) fn extract_response_text(output_items: &[Value]) -> String {

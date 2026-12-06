@@ -36,26 +36,18 @@ pub struct UsageLimitNotice {
 /// `error.type` Codex sends when a usage window (5-hour or weekly) is spent.
 const USAGE_LIMIT_ERROR_TYPE: &str = "usage_limit_reached";
 
-/// The usage-limit notice in an error body, when the body is one.
-pub fn usage_limit_notice(body: &str) -> Option<UsageLimitNotice> {
-    let value = serde_json::from_str::<Value>(body.trim()).ok()?;
-    let error = value.get("error")?;
-    if error.get("type").and_then(Value::as_str) != Some(USAGE_LIMIT_ERROR_TYPE) {
-        return None;
-    }
-    Some(UsageLimitNotice {
-        resets_at: error.get("resets_at").and_then(Value::as_i64),
-        resets_in_seconds: error.get("resets_in_seconds").and_then(Value::as_i64),
-    })
-}
-
-pub fn summarize_error_body(body: &str) -> ErrorBodySummary {
+/// Parse a response error body once into its log/display summary and any
+/// Codex usage-limit notice.
+pub fn parse_error_body(body: &str) -> (ErrorBodySummary, Option<UsageLimitNotice>) {
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        return ErrorBodySummary {
-            message: None,
-            snippet: "empty response body".to_string(),
-        };
+        return (
+            ErrorBodySummary {
+                message: None,
+                snippet: "empty response body".to_string(),
+            },
+            None,
+        );
     }
 
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
@@ -64,16 +56,42 @@ pub fn summarize_error_body(body: &str) -> ErrorBodySummary {
             .and_then(|v| v.as_str())
             .or_else(|| value.get("message").and_then(|v| v.as_str()))
             .map(str::to_string);
-        return ErrorBodySummary {
-            message,
-            snippet: truncate_for_log(&value.to_string(), ERROR_SNIPPET_CHARS),
-        };
+        let notice = value.get("error").and_then(|error| {
+            if error.get("type").and_then(Value::as_str) != Some(USAGE_LIMIT_ERROR_TYPE) {
+                return None;
+            }
+            Some(UsageLimitNotice {
+                resets_at: error.get("resets_at").and_then(Value::as_i64),
+                resets_in_seconds: error.get("resets_in_seconds").and_then(Value::as_i64),
+            })
+        });
+        return (
+            ErrorBodySummary {
+                message,
+                snippet: truncate_for_log(&value.to_string(), ERROR_SNIPPET_CHARS),
+            },
+            notice,
+        );
     }
 
-    ErrorBodySummary {
-        message: None,
-        snippet: truncate_for_log(trimmed, ERROR_SNIPPET_CHARS),
-    }
+    (
+        ErrorBodySummary {
+            message: None,
+            snippet: truncate_for_log(trimmed, ERROR_SNIPPET_CHARS),
+        },
+        None,
+    )
+}
+
+/// The usage-limit notice in an error body, when the body is one.
+#[cfg(test)]
+pub fn usage_limit_notice(body: &str) -> Option<UsageLimitNotice> {
+    parse_error_body(body).1
+}
+
+#[cfg(test)]
+pub fn summarize_error_body(body: &str) -> ErrorBodySummary {
+    parse_error_body(body).0
 }
 
 /// Outcome of reading a body whose stream may be cut before the end.
@@ -107,7 +125,11 @@ pub async fn read_body_limited_or_partial(
         });
     }
 
-    let mut body = Vec::new();
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(limit));
+    let mut body = Vec::with_capacity(initial_cap);
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {

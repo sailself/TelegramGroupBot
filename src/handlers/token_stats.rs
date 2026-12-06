@@ -115,7 +115,7 @@ fn build_burn_baby_burn_response_html(message: &Message, total_tokens: i64) -> S
     format!("{body}\n\n{}", random_token_footer(message, "burn_footer"))
 }
 
-fn format_token_user_lines_html(rows: &[TokenUserStat]) -> Vec<String> {
+fn format_token_user_lines_inner(rows: &[TokenUserStat], bold_html: bool) -> Vec<String> {
     let label_map = crate::llm::prompting::build_display_label_map(
         rows.iter()
             .map(|row| (row.user_id, row.username.as_deref().unwrap_or("Anonymous"))),
@@ -124,19 +124,28 @@ fn format_token_user_lines_html(rows: &[TokenUserStat]) -> Vec<String> {
     rows.iter()
         .enumerate()
         .map(|(index, row)| {
-            let label = label_map.get(&row.user_id).cloned().unwrap_or_else(|| {
-                row.username
-                    .clone()
-                    .unwrap_or_else(|| "Anonymous".to_string())
-            });
-            format!(
-                "{}. <b>{}</b>: <b>{}</b> tokens",
-                index + 1,
-                escape_html(&label),
-                format_compact_token_count(row.total_tokens)
-            )
+            let raw_label = label_map
+                .get(&row.user_id)
+                .map(String::as_str)
+                .or(row.username.as_deref())
+                .unwrap_or("Anonymous");
+            let tokens = format_compact_token_count(row.total_tokens);
+            if bold_html {
+                format!(
+                    "{}. <b>{}</b>: <b>{}</b> tokens",
+                    index + 1,
+                    escape_html(raw_label),
+                    tokens
+                )
+            } else {
+                format!("{}. {}: {} tokens", index + 1, raw_label, tokens)
+            }
         })
         .collect()
+}
+
+fn format_token_user_lines_html(rows: &[TokenUserStat]) -> Vec<String> {
+    format_token_user_lines_inner(rows, true)
 }
 
 fn build_token_devourers_response_html(message: &Message, rows: &[TokenUserStat]) -> String {
@@ -160,27 +169,7 @@ fn build_token_devourers_response_html(message: &Message, rows: &[TokenUserStat]
 }
 
 fn format_token_user_lines(rows: &[TokenUserStat]) -> Vec<String> {
-    let label_map = crate::llm::prompting::build_display_label_map(
-        rows.iter()
-            .map(|row| (row.user_id, row.username.as_deref().unwrap_or("Anonymous"))),
-    );
-
-    rows.iter()
-        .enumerate()
-        .map(|(index, row)| {
-            let label = label_map.get(&row.user_id).cloned().unwrap_or_else(|| {
-                row.username
-                    .clone()
-                    .unwrap_or_else(|| "Anonymous".to_string())
-            });
-            format!(
-                "{}. {}: {} tokens",
-                index + 1,
-                label,
-                format_compact_token_count(row.total_tokens)
-            )
-        })
-        .collect()
+    format_token_user_lines_inner(rows, false)
 }
 
 fn build_token_stats_total_response(total_tokens: i64) -> String {
@@ -231,7 +220,8 @@ async fn send_plain_text_report(
     report: &str,
     telegraph_notice: &str,
 ) -> Result<()> {
-    let too_long = report.lines().count() > 22 || report.len() > CONFIG.telegram.max_length;
+    let too_long =
+        report.lines().count() > 22 || report.chars().count() > CONFIG.telegram.max_length;
     if !too_long {
         send_message_with_retry(bot, message.chat.id, report, Some(message.id)).await?;
         return Ok(());

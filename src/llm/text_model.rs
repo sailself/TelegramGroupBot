@@ -46,7 +46,6 @@ pub(crate) fn resolve_exact_model_identifier_with_models(
 fn resolve_alias_to_model_id_with_models(
     identifier: &str,
     models: &[ThirdPartyModelConfig],
-    alias_map: &[(&str, &str)],
 ) -> Option<String> {
     if let Some(exact) = resolve_exact_model_identifier_with_models(identifier, models) {
         return Some(exact);
@@ -58,12 +57,6 @@ fn resolve_alias_to_model_id_with_models(
     }
     if alias == MODEL_GEMINI {
         return Some(MODEL_GEMINI.to_string());
-    }
-
-    for (token, model) in alias_map {
-        if alias == *token && !model.trim().is_empty() {
-            return Some((*model).to_string());
-        }
     }
 
     let fuzzy_matches = models
@@ -89,7 +82,6 @@ fn resolve_alias_to_model_id_with_models(
 pub(crate) fn normalize_model_identifier_with_models(
     identifier: &str,
     models: &[ThirdPartyModelConfig],
-    alias_map: &[(&str, &str)],
 ) -> String {
     let stripped = identifier.trim();
     if stripped.is_empty() {
@@ -99,16 +91,28 @@ pub(crate) fn normalize_model_identifier_with_models(
         return MODEL_GEMINI.to_string();
     }
 
-    resolve_alias_to_model_id_with_models(stripped, models, alias_map)
-        .unwrap_or_else(|| stripped.to_string())
+    resolve_alias_to_model_id_with_models(stripped, models).unwrap_or_else(|| stripped.to_string())
 }
 
 pub(crate) fn ready_runtime_providers(models: &[ThirdPartyModelConfig]) -> Vec<ThirdPartyProvider> {
-    models
-        .iter()
-        .filter(|config| is_runtime_provider_ready(config.provider))
-        .map(|config| config.provider)
-        .collect()
+    let mut ready = Vec::new();
+    let mut checked = [false; 5];
+    for config in models {
+        let idx = match config.provider {
+            ThirdPartyProvider::OpenRouter => 0,
+            ThirdPartyProvider::Nvidia => 1,
+            ThirdPartyProvider::Ollama => 2,
+            ThirdPartyProvider::OpenAI => 3,
+            ThirdPartyProvider::OpenAICodex => 4,
+        };
+        if !checked[idx] {
+            checked[idx] = true;
+            if is_runtime_provider_ready(config.provider) {
+                ready.push(config.provider);
+            }
+        }
+    }
+    ready
 }
 
 fn is_third_party_model_available_with_ready_providers(
@@ -161,7 +165,7 @@ pub(crate) fn resolve_default_text_model_with_models(
     } else if trimmed.eq_ignore_ascii_case("openai-codex") {
         OPENAI_CODEX_SELECTED_MODEL_ID.to_string()
     } else {
-        normalize_model_identifier_with_models(trimmed, models, &[])
+        normalize_model_identifier_with_models(trimmed, models)
     };
 
     if normalized == MODEL_GEMINI {
@@ -239,7 +243,7 @@ pub(crate) fn default_text_model_is_codex(
     if trimmed.eq_ignore_ascii_case("openai-codex") {
         return true;
     }
-    let normalized = normalize_model_identifier_with_models(trimmed, models, &[]);
+    let normalized = normalize_model_identifier_with_models(trimmed, models);
     match models.iter().find(|config| config.id == normalized) {
         Some(config) => config.provider == ThirdPartyProvider::OpenAICodex,
         None => matches!(
@@ -510,20 +514,12 @@ mod tests {
                 "google/gemma-3n-e4b-it",
             ),
         ];
-        let aliases = [
-            ("llama", ""),
-            ("grok", ""),
-            ("qwen", "openrouter:qwen/qwen3-next-80b-a3b-instruct:free"),
-            ("deepseek", ""),
-            ("gpt", ""),
-        ];
-
         assert_eq!(
-            normalize_model_identifier_with_models("qwen", &models, &aliases),
+            normalize_model_identifier_with_models("qwen", &models),
             "openrouter:qwen/qwen3-next-80b-a3b-instruct:free"
         );
         assert_eq!(
-            normalize_model_identifier_with_models("google/gemma-3n-e4b-it", &models, &aliases),
+            normalize_model_identifier_with_models("google/gemma-3n-e4b-it", &models),
             "nvidia:google/gemma-3n-e4b-it"
         );
     }
@@ -534,24 +530,17 @@ mod tests {
             model(ThirdPartyProvider::OpenRouter, "Shared OR", "shared/model"),
             model(ThirdPartyProvider::Nvidia, "Shared NV", "shared/model"),
         ];
-        let aliases = [
-            ("llama", ""),
-            ("grok", ""),
-            ("qwen", ""),
-            ("deepseek", ""),
-            ("gpt", ""),
-        ];
 
         assert_eq!(
-            normalize_model_identifier_with_models("shared/model", &models, &aliases),
+            normalize_model_identifier_with_models("shared/model", &models),
             "shared/model"
         );
         assert_eq!(
-            normalize_model_identifier_with_models("nvidia:shared/model", &models, &aliases),
+            normalize_model_identifier_with_models("nvidia:shared/model", &models),
             "nvidia:shared/model"
         );
         assert_eq!(
-            normalize_model_identifier_with_models("openrouter:shared/model", &models, &aliases),
+            normalize_model_identifier_with_models("openrouter:shared/model", &models),
             "openrouter:shared/model"
         );
     }

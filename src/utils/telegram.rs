@@ -1,4 +1,5 @@
 use std::future::IntoFuture;
+use std::io::Write as _;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -17,13 +18,13 @@ const CHAT_ACTION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(4);
 
 /// How many times a Telegram request is attempted before its error is
 /// returned to the caller.
-pub const TELEGRAM_RETRY_ATTEMPTS: usize = 3;
+const TELEGRAM_RETRY_ATTEMPTS: usize = 3;
 const TELEGRAM_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(1_500);
 
 /// Whether a Telegram request failure is transient and worth retrying.
 /// API rejections (bad markup, unmodified message, missing rights) are
 /// permanent and must surface immediately.
-pub fn telegram_error_is_retryable(err: &RequestError) -> bool {
+fn telegram_error_is_retryable(err: &RequestError) -> bool {
     matches!(
         err,
         RequestError::Network(_) | RequestError::RetryAfter(_) | RequestError::Io(_)
@@ -128,6 +129,7 @@ pub async fn run_with_status_message<T>(
     work: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
     run_with_status_report(work, |error| {
+        let mut partial_delivery = false;
         let text = if error.is::<crate::utils::timing::OperationDeadlineExceeded>() {
             "This request reached its time limit. Please try a smaller request.".to_string()
         } else if let Some(gemini_error) =
@@ -139,7 +141,8 @@ pub async fn run_with_status_message<T>(
         {
             usage_limit.user_message()
         } else if let Some(delivery_error) = error.downcast_ref::<ImageDeliveryError>() {
-            delivery_error.user_message().to_string()
+            partial_delivery = delivery_error.delivered > 0;
+            delivery_error.user_message()
         } else if let Some(gif_error) = error.downcast_ref::<GifUserError>() {
             gif_error.0.to_string()
         } else if error.is::<GifDeliveryError>() {
@@ -163,9 +166,6 @@ pub async fn run_with_status_message<T>(
         } else {
             failure_text.to_string()
         };
-        let partial_delivery = error
-            .downcast_ref::<ImageDeliveryError>()
-            .is_some_and(|failure| failure.delivered > 0);
         async move {
             let reported = retry_telegram("terminal command status", || {
                 bot.edit_message_text(chat_id, message_id, text.clone())
@@ -221,10 +221,18 @@ pub fn start_chat_action_heartbeat(
 ) -> ChatActionHeartbeat {
     let task_handle = tokio::spawn(async move {
         loop {
-            if let Err(err) = bot.send_chat_action(chat_id, action).await {
-                warn!("send_chat_action failed: {err}");
-            }
-            tokio::time::sleep(CHAT_ACTION_HEARTBEAT_INTERVAL).await;
+            let sleep_for = match bot.send_chat_action(chat_id, action).await {
+                Ok(_) => CHAT_ACTION_HEARTBEAT_INTERVAL,
+                Err(RequestError::RetryAfter(wait)) => {
+                    warn!("send_chat_action hit flood control; backing off {wait:?}");
+                    wait.duration().max(CHAT_ACTION_HEARTBEAT_INTERVAL)
+                }
+                Err(err) => {
+                    warn!("send_chat_action failed: {err}");
+                    CHAT_ACTION_HEARTBEAT_INTERVAL
+                }
+            };
+            tokio::time::sleep(sleep_for).await;
         }
     });
 
@@ -233,16 +241,22 @@ pub fn start_chat_action_heartbeat(
     }
 }
 
-pub fn normalize_supergroup_chat_id_for_link(chat_id: i64) -> Option<String> {
-    let raw = chat_id.to_string();
-    if let Some(normalized) = raw.strip_prefix("-100") {
-        if normalized.is_empty() {
-            None
-        } else {
-            Some(normalized.to_string())
-        }
-    } else {
+fn normalize_supergroup_chat_id_for_link(chat_id: i64) -> Option<u64> {
+    if chat_id >= -100 {
+        return None;
+    }
+    // Supergroup IDs are `-100<positive_id>`. Check decimal prefix without allocating.
+    let abs = chat_id.unsigned_abs();
+    let mut digits = [0u8; 20];
+    let mut buf = &mut digits[..];
+    let _ = write!(buf, "{abs}");
+    let written = 20 - buf.len();
+    let s = std::str::from_utf8(&digits[..written]).ok()?;
+    let stripped = s.strip_prefix("100")?;
+    if stripped.is_empty() {
         None
+    } else {
+        stripped.parse().ok()
     }
 }
 
@@ -307,18 +321,7 @@ pub(crate) async fn send_message_with_retry_parse_mode(
     reply_to: Option<MessageId>,
     parse_mode: Option<ParseMode>,
 ) -> Result<Message> {
-    retry_telegram("send_message", || {
-        let mut request = bot.send_message(chat_id, text.to_string());
-        if let Some(reply_to) = reply_to {
-            request = request.reply_parameters(ReplyParameters::new(reply_to));
-        }
-        if let Some(parse_mode) = parse_mode {
-            request = request.parse_mode(parse_mode);
-        }
-        request
-    })
-    .await
-    .map_err(Into::into)
+    reply_with_retry(bot, chat_id, text, reply_to, parse_mode, None).await
 }
 
 pub(crate) async fn edit_message_text_with_retry(
@@ -465,7 +468,7 @@ mod tests {
     fn normalizes_supergroup_chat_ids_for_links() {
         assert_eq!(
             normalize_supergroup_chat_id_for_link(-1001374348669),
-            Some("1374348669".to_string())
+            Some(1374348669)
         );
         assert_eq!(
             build_message_link(-1001374348669, 2229136),

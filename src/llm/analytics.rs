@@ -126,7 +126,14 @@ pub fn validate(spec: &QuerySpec) -> Result<(), String> {
     Ok(())
 }
 
-pub fn normalize_and_validate(mut spec: QuerySpec) -> Result<QuerySpec, String> {
+#[cfg(test)]
+pub fn normalize_and_validate(spec: QuerySpec) -> Result<QuerySpec, String> {
+    normalize_and_validate_with_term(spec).map(|(spec, _)| spec)
+}
+
+pub fn normalize_and_validate_with_term(
+    mut spec: QuerySpec,
+) -> Result<(QuerySpec, Option<crate::db::search::SearchQuery>), String> {
     validate(&spec)?;
 
     for (field, value) in [
@@ -159,24 +166,36 @@ pub fn normalize_and_validate(mut spec: QuerySpec) -> Result<QuerySpec, String> 
         return Err("date_from must be earlier than date_to".to_string());
     }
 
-    if let Some(term) = spec.filters.term.as_deref() {
+    let normalized_term = if let Some(term) = spec.filters.term.as_deref() {
         let normalized = crate::db::search::normalize_search_query(term);
         if crate::db::search::build_and_match_expression(&normalized).is_none() {
             return Err("term must contain at least one searchable token".to_string());
         }
-    }
+        Some(normalized)
+    } else {
+        None
+    };
 
     spec.limit = Some(
         spec.limit
             .unwrap_or(DEFAULT_ANALYTICS_LIMIT)
             .clamp(1, MAX_ANALYTICS_LIMIT),
     );
-    Ok(spec)
+    Ok((spec, normalized_term))
 }
 
 /// Compile to `(sql, binds)`. `chat_id` is always the first bind. Call
 /// `normalize_and_validate` first; date bounds and the limit must be canonical.
+#[cfg(test)]
 pub fn compile(spec: &QuerySpec, chat_id: i64) -> (String, Vec<Bind>) {
+    compile_with_term(spec, chat_id, None)
+}
+
+pub fn compile_with_term(
+    spec: &QuerySpec,
+    chat_id: i64,
+    pre_normalized_term: Option<&crate::db::search::SearchQuery>,
+) -> (String, Vec<Bind>) {
     let mut binds: Vec<Bind> = vec![Bind::Int(chat_id)];
 
     let (group_select, group_expr) = match spec.group_by {
@@ -235,8 +254,15 @@ pub fn compile(spec: &QuerySpec, chat_id: i64) -> (String, Vec<Bind>) {
     }
 
     if let Some(term) = nonempty(&spec.filters.term) {
-        let normalized = crate::db::search::normalize_search_query(&term);
-        let expression = crate::db::search::build_and_match_expression(&normalized)
+        let owned;
+        let normalized = match pre_normalized_term {
+            Some(pre) => pre,
+            None => {
+                owned = crate::db::search::normalize_search_query(&term);
+                &owned
+            }
+        };
+        let expression = crate::db::search::build_and_match_expression(normalized)
             .expect("validated analytics term must contain search tokens");
         sql.push_str(
             " AND m.id IN (SELECT messages_fts.rowid FROM messages_fts WHERE messages_fts MATCH ?)",

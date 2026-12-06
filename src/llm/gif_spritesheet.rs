@@ -85,9 +85,14 @@ pub(super) fn assemble(bytes: &[u8], count: u32, duration_ms: u32) -> Result<Vec
         for index in 0..count {
             let (x1, x2) = xs[(index % columns) as usize];
             let (y1, y2) = ys[(index / columns) as usize];
-            let frame = sheet.view(x1, y1, x2 - x1, y2 - y1).to_image();
-            let frame =
-                image::imageops::resize(&frame, frame_width, frame_height, FilterType::Triangle);
+            let tile_w = x2 - x1;
+            let tile_h = y2 - y1;
+            let view = sheet.view(x1, y1, tile_w, tile_h);
+            let frame = if tile_w == frame_width && tile_h == frame_height {
+                view.to_image()
+            } else {
+                image::imageops::resize(&*view, frame_width, frame_height, FilterType::Triangle)
+            };
             encoder
                 .encode_frame(image::Frame::from_parts(
                     frame,

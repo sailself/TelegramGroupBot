@@ -80,8 +80,8 @@ pub(super) fn unverified_chat_link_ids(answer: &str, chat_id: i64, valid_ids: &[
     let mut rest = answer;
     while let Some(pos) = rest.find(&needle) {
         let after = &rest[pos + needle.len()..];
-        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-        if let Ok(id) = digits.parse::<i64>() {
+        let digit_len = after.bytes().take_while(u8::is_ascii_digit).count();
+        if let Ok(id) = after[..digit_len].parse::<i64>() {
             if !valid.contains(&id) && !unverified.contains(&id) {
                 unverified.push(id);
             }
@@ -90,7 +90,7 @@ pub(super) fn unverified_chat_link_ids(answer: &str, chat_id: i64, valid_ids: &[
         // none follow. `after` already excludes this needle match, so the loop still
         // makes progress even with no digits, without slicing into a multibyte UTF-8
         // boundary or indexing past the end of the string.
-        rest = &after[digits.len()..];
+        rest = &after[digit_len..];
     }
     unverified
 }
@@ -324,7 +324,6 @@ pub(super) fn build_chat_search_pending_request(
         chat_id: message.chat.id.0,
         message_id: message.id.0 as i64,
         selection_message_id,
-        original_user_id: user_id,
         llm_invocation_id: audit_context.map(|context| context.invocation_id),
         timestamp: now_unix_seconds(),
         command_timer,

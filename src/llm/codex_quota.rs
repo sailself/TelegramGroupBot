@@ -6,8 +6,10 @@
 //! compared lazily (nothing has to run when it expires) and kept in a small
 //! file beside the selected-model record so a restart does not forget it.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -109,11 +111,25 @@ impl CodexUsageLimitError {
     }
 }
 
+static HOLD_PERSIST_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// The current hold and, outside tests, the file that keeps it across restarts.
 #[derive(Debug, Default)]
 struct HoldStore {
     hold: Option<CodexQuotaHold>,
     path: Option<PathBuf>,
+}
+
+enum PendingHoldPersist {
+    Write {
+        seq: u64,
+        path: PathBuf,
+        hold: CodexQuotaHold,
+    },
+    Remove {
+        seq: u64,
+        path: PathBuf,
+    },
 }
 
 impl HoldStore {
@@ -124,42 +140,55 @@ impl HoldStore {
         }
     }
 
-    fn set(&mut self, hold: CodexQuotaHold) {
-        if let Some(path) = self.path.as_deref() {
-            if let Err(err) = write_hold_file(path, &hold) {
-                warn!(
-                    "Failed to save the Codex quota hold to {}: {err}",
-                    path.display()
-                );
-            }
-        }
-        self.hold = Some(hold);
+    fn set_deferred(&mut self, hold: CodexQuotaHold) -> Option<PendingHoldPersist> {
+        self.hold = Some(hold.clone());
+        let seq = HOLD_PERSIST_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.path.as_ref().map(|path| PendingHoldPersist::Write {
+            seq,
+            path: path.clone(),
+            hold,
+        })
     }
 
-    fn clear(&mut self) {
+    fn clear_deferred(&mut self) -> Option<PendingHoldPersist> {
         self.hold = None;
-        if let Some(path) = self.path.as_deref() {
-            if let Err(err) = fs::remove_file(path) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    warn!(
-                        "Failed to remove the Codex quota hold file {}: {err}",
-                        path.display()
-                    );
-                }
-            }
-        }
+        let seq = HOLD_PERSIST_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.path.as_ref().map(|path| PendingHoldPersist::Remove {
+            seq,
+            path: path.clone(),
+        })
     }
 
     /// The hold if it has not expired. An expired one is dropped along with
     /// its file, so expiry needs no timer.
-    fn unexpired(&mut self, now: i64) -> Option<CodexQuotaHold> {
-        let hold = self.hold.as_ref()?;
+    fn unexpired_deferred(
+        &mut self,
+        now: i64,
+    ) -> (Option<CodexQuotaHold>, Option<PendingHoldPersist>) {
+        let Some(hold) = self.hold.as_ref() else {
+            return (None, None);
+        };
         if now >= hold.until {
             info!("The Codex quota hold expired; Codex is selectable again");
-            self.clear();
-            return None;
+            return (None, self.clear_deferred());
         }
-        self.hold.clone()
+        (self.hold.clone(), None)
+    }
+
+    #[cfg(test)]
+    fn set(&mut self, hold: CodexQuotaHold) {
+        if let Some(pending) = self.set_deferred(hold) {
+            apply_hold_persist(pending);
+        }
+    }
+
+    #[cfg(test)]
+    fn unexpired(&mut self, now: i64) -> Option<CodexQuotaHold> {
+        let (hold, pending) = self.unexpired_deferred(now);
+        if let Some(pending) = pending {
+            apply_hold_persist(pending);
+        }
+        hold
     }
 }
 
@@ -189,13 +218,55 @@ fn read_hold_file(path: &Path) -> Option<CodexQuotaHold> {
 }
 
 fn write_hold_file(path: &Path, hold: &CodexQuotaHold) -> std::io::Result<()> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
+    let contents = serde_json::to_vec(hold).map_err(std::io::Error::other)?;
+    crate::llm::openai_codex::write_private_file(path, &contents).map_err(std::io::Error::other)
+}
+
+fn apply_hold_persist(pending: PendingHoldPersist) {
+    static PERSIST_LOCK: std::sync::LazyLock<parking_lot::Mutex<HashMap<PathBuf, u64>>> =
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+    let mut last_seq_by_path = PERSIST_LOCK.lock();
+    let (seq, path) = match &pending {
+        PendingHoldPersist::Write { seq, path, .. } | PendingHoldPersist::Remove { seq, path } => {
+            (*seq, path)
+        }
+    };
+    if last_seq_by_path.get(path).copied().unwrap_or(0) >= seq {
+        return;
     }
-    fs::write(path, serde_json::to_vec(hold)?)
+    let path_key = path.clone();
+    match pending {
+        PendingHoldPersist::Write { path, hold, .. } => {
+            if let Err(err) = write_hold_file(&path, &hold) {
+                warn!(
+                    "Failed to save the Codex quota hold to {}: {err}",
+                    path.display()
+                );
+            }
+        }
+        PendingHoldPersist::Remove { path, .. } => {
+            if let Err(err) = fs::remove_file(&path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        "Failed to remove the Codex quota hold file {}: {err}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    last_seq_by_path.insert(path_key, seq);
+}
+
+fn persist_hold_change(pending: Option<PendingHoldPersist>) {
+    let Some(pending) = pending else {
+        return;
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || apply_hold_persist(pending));
+    } else {
+        apply_hold_persist(pending);
+    }
 }
 
 #[cfg(not(test))]
@@ -232,7 +303,8 @@ pub fn note_usage_limit(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    with_store(|store| store.set(CodexQuotaHold { until, account_id }));
+    let pending = with_store(|store| store.set_deferred(CodexQuotaHold { until, account_id }));
+    persist_hold_change(pending);
     info!("Codex usage limit reached; Codex is on hold until unix time {until}");
     CodexUsageLimitError { until }
 }
@@ -241,7 +313,9 @@ pub fn note_usage_limit(
 pub fn active_hold() -> Option<CodexQuotaHold> {
     // The account id costs an auth-file read, so it is only looked up while a
     // hold exists that is bound to an account.
-    let hold = with_store(|store| store.unexpired(now_unix_seconds()))?;
+    let (hold, pending) = with_store(|store| store.unexpired_deferred(now_unix_seconds()));
+    persist_hold_change(pending);
+    let hold = hold?;
     let current_account = hold
         .account_id
         .as_ref()
@@ -337,12 +411,15 @@ pub fn reconcile_with_usage(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_string);
-            with_store(|store| store.set(CodexQuotaHold { until, account_id }));
+            let pending =
+                with_store(|store| store.set_deferred(CodexQuotaHold { until, account_id }));
+            persist_hold_change(pending);
             info!("Codex usage shows a spent window; Codex is on hold until unix time {until}");
         }
         UsageVerdict::Available => {
             if before.is_some() {
-                with_store(HoldStore::clear);
+                let pending = with_store(HoldStore::clear_deferred);
+                persist_hold_change(pending);
                 info!("Codex usage shows no spent window; the quota hold is cleared");
             }
         }

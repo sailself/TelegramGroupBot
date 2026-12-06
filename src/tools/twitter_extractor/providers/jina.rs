@@ -4,8 +4,8 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 use super::{
-    fetch_and_parse, ProviderError, ProviderErrorKind, ProviderFetch, TwitterFetchConfig,
-    TwitterProvider,
+    build_validated_endpoint, fetch_and_parse, provider_error, ProviderError, ProviderErrorKind,
+    ProviderFetch, TwitterFetchConfig, TwitterProvider,
 };
 use crate::tools::twitter_extractor::model::{
     is_usable_direct_video_url, is_usable_pbs_image_url, parse_allowed_media_url,
@@ -30,12 +30,7 @@ fn error(
     detail: &str,
     status: Option<reqwest::StatusCode>,
 ) -> ProviderError {
-    ProviderError {
-        provider: TwitterProvider::Jina,
-        kind,
-        status,
-        detail: detail.to_owned(),
-    }
+    provider_error(TwitterProvider::Jina, kind, detail, status)
 }
 
 pub(crate) fn parse(body: &[u8], identity: &XStatusIdentity) -> Result<XPost, ProviderError> {
@@ -135,20 +130,12 @@ pub(crate) async fn fetch(
     identity: &XStatusIdentity,
     timeout: Duration,
 ) -> Result<XPost, ProviderError> {
-    if identity.id.is_empty() || !identity.id.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(error(
-            ProviderErrorKind::Incomplete,
-            "requested status ID was invalid",
-            None,
-        ));
-    }
-    let mut endpoint = config.jina_reader_endpoint.clone();
-    let mut path = endpoint.path().trim_end_matches('/').to_owned();
-    path.push('/');
-    path.push_str(identity.canonical_url.as_str());
-    endpoint.set_path(&path);
-    endpoint.set_query(None);
-    endpoint.set_fragment(None);
+    let endpoint = build_validated_endpoint(
+        TwitterProvider::Jina,
+        &config.jina_reader_endpoint,
+        identity,
+        &format!("/{}", identity.canonical_url.as_str()),
+    )?;
     let bearer = config
         .jina_api_key
         .as_deref()
@@ -186,6 +173,15 @@ fn looks_like_timestamp(text: &str) -> bool {
     }
 }
 
+fn line_is_stop_or_prefix(stripped: &str, stops: &[&str], prefixes: &[&str]) -> bool {
+    stops.iter().any(|stop| stripped.eq_ignore_ascii_case(stop))
+        || prefixes.iter().any(|prefix| {
+            stripped
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
+}
+
 fn collect_relevant_lines(block: &str) -> Vec<String> {
     let stops = [
         "new to x?",
@@ -215,15 +211,14 @@ fn collect_relevant_lines(block: &str) -> Vec<String> {
     let mut seen = false;
     for line in block.lines() {
         let stripped = line.trim();
-        let lowered = stripped.to_lowercase();
         if !collecting {
-            if lowered == "conversation" {
+            if stripped.eq_ignore_ascii_case("conversation") {
                 collecting = true;
             }
             continue;
         }
         if !seen {
-            if stripped.is_empty() || stripped.chars().all(|c| c == '-') {
+            if stripped.is_empty() || stripped.bytes().all(|b| b == b'-') {
                 continue;
             }
             seen = true;
@@ -234,9 +229,7 @@ fn collect_relevant_lines(block: &str) -> Vec<String> {
             }
             continue;
         }
-        if stops.contains(&lowered.as_str())
-            || prefixes.iter().any(|prefix| lowered.starts_with(prefix))
-        {
+        if line_is_stop_or_prefix(stripped, &stops, &prefixes) {
             break;
         }
         out.push(line.to_owned());
@@ -247,13 +240,10 @@ fn collect_relevant_lines(block: &str) -> Vec<String> {
     let mut fallback = Vec::new();
     for line in block.lines() {
         let stripped = line.trim();
-        let lowered = stripped.to_lowercase();
         if stripped.is_empty() {
             continue;
         }
-        if stops.contains(&lowered.as_str())
-            || prefixes.iter().any(|prefix| lowered.starts_with(prefix))
-        {
+        if line_is_stop_or_prefix(stripped, &stops, &prefixes) {
             break;
         }
         fallback.push(line.to_owned());
@@ -462,43 +452,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn jina_fetch_omits_blank_bearer_header() {
+    async fn jina_fetch_omits_authorization_without_a_usable_key() {
         let body = include_bytes!("../fixtures/jina_photo.txt");
-        let server = TestServer::new(vec![ExpectedRequest::new(
-            "GET",
-            "/https://x.com/i/status/123",
-            response_with_content_length(body.len(), body.to_vec()),
-        )
-        .without_header("authorization")]);
-        fetch(
-            crate::utils::http::get_http_client_no_redirect(),
-            &config(server.base_url(), None),
-            &identity("123"),
-            Duration::from_secs(1),
-        )
-        .await
-        .unwrap();
-        server.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn jina_fetch_omits_whitespace_bearer_header() {
-        let body = include_bytes!("../fixtures/jina_photo.txt");
-        let server = TestServer::new(vec![ExpectedRequest::new(
-            "GET",
-            "/https://x.com/i/status/123",
-            response_with_content_length(body.len(), body.to_vec()),
-        )
-        .without_header("authorization")]);
-        fetch(
-            crate::utils::http::get_http_client_no_redirect(),
-            &config(server.base_url(), Some("   ")),
-            &identity("123"),
-            Duration::from_secs(1),
-        )
-        .await
-        .unwrap();
-        server.join().unwrap();
+        for key in [None, Some("   ")] {
+            let server = TestServer::new(vec![ExpectedRequest::new(
+                "GET",
+                "/https://x.com/i/status/123",
+                response_with_content_length(body.len(), body.to_vec()),
+            )
+            .without_header("authorization")]);
+            fetch(
+                crate::utils::http::get_http_client_no_redirect(),
+                &config(server.base_url(), key),
+                &identity("123"),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            server.join().unwrap();
+        }
     }
 
     #[tokio::test]

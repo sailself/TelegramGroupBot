@@ -491,17 +491,24 @@ fn desired_auth_file_encoding(mode: CodexAuthStorageMode) -> AuthFileEncoding {
     AuthFileEncoding::PlainText
 }
 
-fn parse_dpapi_envelope(raw: &[u8]) -> Result<Option<DpapiAuthEnvelope>> {
-    let Ok(value) = serde_json::from_slice::<Value>(raw) else {
-        return Ok(None);
-    };
-    if value.get("format").and_then(Value::as_str) != Some(DPAPI_AUTH_FORMAT) {
-        return Ok(None);
+fn decode_auth_file(raw: &[u8], path: &Path) -> Result<LoadedAuthFile> {
+    let value = serde_json::from_slice::<Value>(raw)
+        .with_context(|| format!("Failed to parse Codex auth file {}", path.display()))?;
+    if value.get("format").and_then(Value::as_str) == Some(DPAPI_AUTH_FORMAT) {
+        let envelope = serde_json::from_value::<DpapiAuthEnvelope>(value)
+            .context("Failed to parse protected Codex auth envelope")?;
+        return Ok(LoadedAuthFile {
+            auth: decode_dpapi_auth(envelope)?,
+            encoding: AuthFileEncoding::Dpapi,
+        });
     }
 
-    serde_json::from_value(value)
-        .map(Some)
-        .context("Failed to parse protected Codex auth envelope")
+    let auth = serde_json::from_value::<OpenAICodexAuthFile>(value)
+        .with_context(|| format!("Failed to parse Codex auth file {}", path.display()))?;
+    Ok(LoadedAuthFile {
+        auth,
+        encoding: AuthFileEncoding::PlainText,
+    })
 }
 
 #[cfg(windows)]
@@ -613,22 +620,6 @@ fn decode_dpapi_auth(_envelope: DpapiAuthEnvelope) -> Result<OpenAICodexAuthFile
     ))
 }
 
-fn decode_auth_file(raw: &[u8], path: &Path) -> Result<LoadedAuthFile> {
-    if let Some(envelope) = parse_dpapi_envelope(raw)? {
-        return Ok(LoadedAuthFile {
-            auth: decode_dpapi_auth(envelope)?,
-            encoding: AuthFileEncoding::Dpapi,
-        });
-    }
-
-    let auth = serde_json::from_slice::<OpenAICodexAuthFile>(raw)
-        .with_context(|| format!("Failed to parse Codex auth file {}", path.display()))?;
-    Ok(LoadedAuthFile {
-        auth,
-        encoding: AuthFileEncoding::PlainText,
-    })
-}
-
 fn auth_file_fingerprint(path: &Path) -> Result<Option<AuthFileFingerprint>> {
     match fs::metadata(path) {
         Ok(metadata) => Ok(Some(AuthFileFingerprint {
@@ -735,6 +726,15 @@ fn save_auth_file(auth: &OpenAICodexAuthFile) -> Result<()> {
     Ok(())
 }
 
+async fn save_auth_file_async(auth: OpenAICodexAuthFile) -> Result<OpenAICodexAuthFile> {
+    tokio::task::spawn_blocking(move || {
+        save_auth_file(&auth)?;
+        Ok(auth)
+    })
+    .await
+    .map_err(|err| anyhow!("Codex auth save task failed: {err}"))?
+}
+
 #[cfg(test)]
 fn save_auth_file_to_path(path: &Path, auth: &OpenAICodexAuthFile) -> Result<()> {
     save_auth_file_to_path_with_mode(path, auth, CodexAuthStorageMode::File)
@@ -747,19 +747,20 @@ fn save_auth_file_to_path_with_mode(
 ) -> Result<()> {
     let contents = encode_auth_file(auth, mode)?;
     let _guard = AUTH_FILE_LOCK.write();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     write_private_file(path, &contents)?;
     forget_cached_auth(path);
     Ok(())
 }
 
-fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
     let file_name = path
         .file_name()
         .map(|value| value.to_string_lossy())
@@ -824,6 +825,9 @@ pub fn auth_invalid_reason() -> Option<String> {
 }
 
 fn auth_invalid_reason_at(path: &Path) -> Option<String> {
+    if AUTH_INVALID.read().is_none() {
+        return None;
+    }
     let current = auth_file_fingerprint(path).ok().flatten();
     let mut invalid = AUTH_INVALID.write();
     match invalid.as_ref() {
@@ -875,6 +879,14 @@ pub fn is_auth_ready() -> bool {
             .flatten()
             .and_then(|auth| auth.tokens)
             .is_some()
+}
+
+pub(crate) fn current_account_id() -> Option<String> {
+    let auth = load_auth_file_internal().ok().flatten()?;
+    auth.tokens
+        .and_then(|tokens| tokens.account_id)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 pub fn auth_summary() -> OpenAICodexAuthSummary {
@@ -1087,8 +1099,7 @@ async fn refresh_auth_tokens_at(
         email: parsed.email.clone().or_else(|| existing.email.clone()),
     });
     updated.last_refresh = Some(Utc::now());
-    save_auth_file(&updated)?;
-    Ok(updated)
+    save_auth_file_async(updated).await
 }
 
 /// Refresh after a 401, unless the login is known to be expired or another
@@ -1131,11 +1142,10 @@ pub async fn get_valid_auth_context() -> Result<OpenAICodexAuthContext> {
     })
 }
 
-pub async fn with_locked_auth_account<T>(
+pub(crate) async fn lock_auth_for_account(
     expected_account_id: &str,
-    action: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    let _guard = AUTH_LIFECYCLE_LOCK.lock().await;
+) -> Result<tokio::sync::MutexGuard<'static, ()>> {
+    let guard = AUTH_LIFECYCLE_LOCK.lock().await;
     let auth = load_auth_file_for_lifecycle()?.ok_or_else(|| anyhow!("Codex is not logged in"))?;
     let account_id = auth
         .tokens
@@ -1147,7 +1157,7 @@ pub async fn with_locked_auth_account<T>(
     if account_id != expected_account_id.trim() {
         return Err(anyhow!("The active ChatGPT account changed"));
     }
-    action()
+    Ok(guard)
 }
 
 pub fn codex_headers(
@@ -1171,12 +1181,32 @@ pub fn codex_headers(
     headers
 }
 
+pub fn canonicalize_codex_responses_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.eq_ignore_ascii_case("https://chatgpt.com/backend-api")
+        || trimmed.eq_ignore_ascii_case("https://chatgpt.com/backend-api/v1")
+        || trimmed.eq_ignore_ascii_case("https://chatgpt.com/backend-api/codex")
+        || trimmed.eq_ignore_ascii_case("https://chatgpt.com/backend-api/codex/v1")
+    {
+        "https://chatgpt.com/backend-api/codex".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn codex_base_url() -> String {
     CONFIG.codex.base_url.trim_end_matches('/').to_string()
 }
 
 pub fn codex_response_url() -> String {
     format!("{}/responses", codex_base_url())
+}
+
+pub fn codex_canonical_response_url() -> String {
+    format!(
+        "{}/responses",
+        canonicalize_codex_responses_base_url(&CONFIG.codex.base_url)
+    )
 }
 
 fn codex_usage_url_from_base_url(base_url: &str) -> String {
@@ -1246,144 +1276,41 @@ fn map_usage_window(window: Option<CodexUsageWindowSnapshot>) -> Option<CodexUsa
     })
 }
 
-pub async fn fetch_usage_snapshot() -> Result<CodexUsageSnapshot> {
-    let url = codex_usage_url();
+async fn codex_get_with_refresh(
+    url: &str,
+    query: Option<&[(&str, &str)]>,
+    request_label: &str,
+    context_label: &str,
+) -> Result<(OpenAICodexAuthContext, Option<String>, String)> {
     for attempt in 0..2 {
         let auth = get_valid_auth_context().await?;
-        info!("Fetching Codex usage snapshot");
-        let response = get_http_client()
-            .get(&url)
-            .headers({
-                let mut headers = reqwest::header::HeaderMap::new();
-                for (name, value) in codex_headers(&auth, None) {
-                    headers.insert(
-                        reqwest::header::HeaderName::from_bytes(name.as_bytes())?,
-                        reqwest::header::HeaderValue::from_str(&value)?,
-                    );
-                }
-                headers
-            })
+        let mut request = get_http_client().get(url);
+        if let Some(query) = query {
+            request = request.query(query);
+        }
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in codex_headers(&auth, None) {
+            headers.insert(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes())?,
+                reqwest::header::HeaderValue::from_str(&value)?,
+            );
+        }
+        let response = request
+            .headers(headers)
             .send()
             .await
-            .context("Failed to fetch Codex usage snapshot")?;
+            .with_context(|| format!("Failed to fetch {context_label}"))?;
 
         if response.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-            warn!("Codex usage request unauthorized; refreshing auth and retrying");
+            warn!("{request_label} unauthorized; refreshing auth and retrying");
             force_refresh_auth_tokens().await?;
             continue;
         }
 
         if !response.status().is_success() {
             let status = response.status();
-            error!("Codex usage request failed: status={status}");
-            return Err(anyhow!("Codex usage request failed with status {status}"));
-        }
-
-        let body = response
-            .text()
-            .await
-            .context("Failed to read Codex usage response body")?;
-        let payload = match serde_json::from_str::<CodexUsageResponse>(&body) {
-            Ok(payload) => payload,
-            Err(err) => {
-                error!(
-                    "Failed to parse Codex usage response: bytes={}, error={}",
-                    body.len(),
-                    err
-                );
-                return Err(anyhow!("Failed to parse Codex usage response: {}", err));
-            }
-        };
-
-        info!(
-            "Fetched Codex usage snapshot successfully: plan_type={}",
-            payload.plan_type.as_deref().unwrap_or("unknown")
-        );
-
-        let primary = payload
-            .rate_limit
-            .as_ref()
-            .and_then(|details| map_usage_window(details.primary_window.clone()));
-        let secondary = payload
-            .rate_limit
-            .as_ref()
-            .and_then(|details| map_usage_window(details.secondary_window.clone()));
-        let credits = payload.credits.map(|credits| CodexUsageCredits {
-            has_credits: credits.has_credits,
-            unlimited: credits.unlimited,
-            balance: credits.balance,
-        });
-        let additional_limits = payload
-            .additional_rate_limits
-            .unwrap_or_default()
-            .into_iter()
-            .map(|limit| CodexAdditionalUsageLimit {
-                limit_name: limit.limit_name,
-                metered_feature: limit.metered_feature,
-                primary: limit
-                    .rate_limit
-                    .as_ref()
-                    .and_then(|details| map_usage_window(details.primary_window.clone())),
-                secondary: limit
-                    .rate_limit
-                    .as_ref()
-                    .and_then(|details| map_usage_window(details.secondary_window.clone())),
-            })
-            .collect::<Vec<_>>();
-
-        return Ok(CodexUsageSnapshot {
-            plan_type: payload.plan_type,
-            primary,
-            secondary,
-            credits,
-            additional_limits,
-        });
-    }
-
-    Err(anyhow!("Codex usage request failed after refresh retry"))
-}
-
-pub async fn fetch_models() -> Result<CodexModelList> {
-    let version = if CONFIG.codex.client_version.trim().is_empty() {
-        CODEX_CLIENT_VERSION
-    } else {
-        CONFIG.codex.client_version.trim()
-    };
-    for attempt in 0..2 {
-        let auth = get_valid_auth_context().await?;
-        info!("Fetching Codex model catalog with client_version={version}");
-        let response = get_http_client()
-            .get(format!("{}/models", codex_base_url()))
-            .query(&[("client_version", version)])
-            .headers({
-                let mut headers = reqwest::header::HeaderMap::new();
-                for (name, value) in codex_headers(&auth, None) {
-                    headers.insert(
-                        reqwest::header::HeaderName::from_bytes(name.as_bytes())?,
-                        reqwest::header::HeaderValue::from_str(&value)?,
-                    );
-                }
-                headers
-            })
-            .send()
-            .await
-            .context("Failed to fetch Codex models")?;
-
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-            warn!(
-                "Codex models request unauthorized with client_version={version}; refreshing auth and retrying"
-            );
-            force_refresh_auth_tokens().await?;
-            continue;
-        }
-
-        if !response.status().is_success() {
-            let status = response.status();
-            error!(
-                "Codex models request failed: status={}, client_version={}",
-                status, version
-            );
-            return Err(anyhow!("Codex models request failed with status {status}"));
+            error!("{request_label} failed: status={status}");
+            return Err(anyhow!("{request_label} failed with status {status}"));
         }
 
         let etag = response
@@ -1394,32 +1321,108 @@ pub async fn fetch_models() -> Result<CodexModelList> {
         let body = response
             .text()
             .await
-            .context("Failed to read Codex models response body")?;
-        let payload = match serde_json::from_str::<CodexModelsResponse>(&body) {
-            Ok(payload) => payload,
-            Err(err) => {
-                error!(
-                    "Failed to parse Codex models response: client_version={}, bytes={}, error={}",
-                    version,
-                    body.len(),
-                    err
-                );
-                return Err(anyhow!("Failed to parse Codex models response: {}", err));
-            }
-        };
-        info!(
-            "Fetched Codex model catalog successfully: count={}, client_version={version}",
-            payload.models.len()
-        );
-
-        return Ok(CodexModelList {
-            models: payload.models,
-            etag,
-            account_id: auth.account_id.trim().to_string(),
-        });
+            .with_context(|| format!("Failed to read {context_label} response body"))?;
+        return Ok((auth, etag, body));
     }
 
-    Err(anyhow!("Codex models request failed after refresh retry"))
+    Err(anyhow!("{request_label} failed after refresh retry"))
+}
+
+pub async fn fetch_usage_snapshot() -> Result<CodexUsageSnapshot> {
+    let url = codex_usage_url();
+    info!("Fetching Codex usage snapshot");
+    let (_, _, body) =
+        codex_get_with_refresh(&url, None, "Codex usage request", "Codex usage snapshot").await?;
+    let payload = match serde_json::from_str::<CodexUsageResponse>(&body) {
+        Ok(payload) => payload,
+        Err(err) => {
+            error!(
+                "Failed to parse Codex usage response: bytes={}, error={}",
+                body.len(),
+                err
+            );
+            return Err(anyhow!("Failed to parse Codex usage response: {}", err));
+        }
+    };
+
+    info!(
+        "Fetched Codex usage snapshot successfully: plan_type={}",
+        payload.plan_type.as_deref().unwrap_or("unknown")
+    );
+
+    let primary = payload
+        .rate_limit
+        .as_ref()
+        .and_then(|details| map_usage_window(details.primary_window.clone()));
+    let secondary = payload
+        .rate_limit
+        .as_ref()
+        .and_then(|details| map_usage_window(details.secondary_window.clone()));
+    let credits = payload.credits.map(|credits| CodexUsageCredits {
+        has_credits: credits.has_credits,
+        unlimited: credits.unlimited,
+        balance: credits.balance,
+    });
+    let additional_limits = payload
+        .additional_rate_limits
+        .unwrap_or_default()
+        .into_iter()
+        .map(|limit| CodexAdditionalUsageLimit {
+            limit_name: limit.limit_name,
+            metered_feature: limit.metered_feature,
+            primary: limit
+                .rate_limit
+                .as_ref()
+                .and_then(|details| map_usage_window(details.primary_window.clone())),
+            secondary: limit
+                .rate_limit
+                .as_ref()
+                .and_then(|details| map_usage_window(details.secondary_window.clone())),
+        })
+        .collect::<Vec<_>>();
+
+    Ok(CodexUsageSnapshot {
+        plan_type: payload.plan_type,
+        primary,
+        secondary,
+        credits,
+        additional_limits,
+    })
+}
+
+pub async fn fetch_models() -> Result<CodexModelList> {
+    let version = if CONFIG.codex.client_version.trim().is_empty() {
+        CODEX_CLIENT_VERSION
+    } else {
+        CONFIG.codex.client_version.trim()
+    };
+    let url = format!("{}/models", codex_base_url());
+    let query = [("client_version", version)];
+    info!("Fetching Codex model catalog with client_version={version}");
+    let (auth, etag, body) =
+        codex_get_with_refresh(&url, Some(&query), "Codex models request", "Codex models").await?;
+    let payload = match serde_json::from_str::<CodexModelsResponse>(&body) {
+        Ok(payload) => payload,
+        Err(err) => {
+            error!(
+                "Failed to parse Codex models response: client_version={}, bytes={}, error={}",
+                version,
+                body.len(),
+                err
+            );
+            return Err(anyhow!("Failed to parse Codex models response: {}", err));
+        }
+    };
+    info!(
+        "Fetched Codex model catalog successfully: count={}, client_version={version}",
+        payload.models.len()
+    );
+
+    Ok(CodexModelList {
+        models: payload.models,
+        etag,
+        account_id: auth.account_id.trim().to_string(),
+    })
 }
 
 pub async fn request_device_code() -> Result<DeviceCodeStart> {
@@ -1554,7 +1557,7 @@ pub async fn complete_device_code_login(
             if cancel.load(Ordering::SeqCst) {
                 return Err(anyhow!("Codex device-code login was cancelled"));
             }
-            save_auth_file(&auth)?;
+            let auth = save_auth_file_async(auth).await?;
             info!("Codex device-code login completed successfully");
             return Ok(auth);
         }

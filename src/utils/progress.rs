@@ -104,18 +104,21 @@ impl ProgressReporter {
             return;
         }
         for attempt in 1..=UPDATE_NOW_MAX_ATTEMPTS {
-            if self.try_edit(text).await {
-                return;
-            }
-            if attempt < UPDATE_NOW_MAX_ATTEMPTS {
-                if let Some(allowed_at) = self.next_edit_allowed_at {
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(allowed_at)).await;
+            match self.try_edit(text).await {
+                EditOutcome::Updated | EditOutcome::PermanentFailure => return,
+                EditOutcome::RetryAfter => {
+                    if attempt < UPDATE_NOW_MAX_ATTEMPTS {
+                        if let Some(allowed_at) = self.next_edit_allowed_at {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(allowed_at))
+                                .await;
+                        }
+                    }
                 }
             }
         }
     }
 
-    async fn try_edit(&mut self, text: &str) -> bool {
+    async fn try_edit(&mut self, text: &str) -> EditOutcome {
         match self
             .bot
             .edit_message_text(
@@ -128,23 +131,28 @@ impl ProgressReporter {
             Ok(_) => {
                 self.last_text = text.to_string();
                 self.next_edit_allowed_at = Some(Instant::now() + self.min_interval);
-                true
+                EditOutcome::Updated
             }
             Err(RequestError::RetryAfter(wait)) => {
                 let wait = wait.duration().max(self.min_interval);
                 warn!("progress edit hit flood control; backing off {wait:?}");
                 self.next_edit_allowed_at = Some(Instant::now() + wait);
-                false
+                EditOutcome::RetryAfter
             }
             Err(err) => {
                 debug!("progress edit failed (ignored): {err}");
                 // Leave the throttle window unchanged on unrelated errors so a
                 // later phase update can still try.
-                self.next_edit_allowed_at = Some(Instant::now() + self.min_interval);
-                false
+                EditOutcome::PermanentFailure
             }
         }
     }
+}
+
+enum EditOutcome {
+    Updated,
+    RetryAfter,
+    PermanentFailure,
 }
 
 impl ProgressSink for ProgressReporter {

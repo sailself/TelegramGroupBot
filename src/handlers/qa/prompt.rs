@@ -92,11 +92,15 @@ pub(super) fn prepare_qa_input(
 /// Gemini watches the YouTube links found in `query_base` (the question plus
 /// the direct reply) and reads `question` with its own links lifted out.
 fn gemini_youtube_input(query_base: &str, question: &str) -> Option<GeminiYoutubeInput> {
-    let (_, urls) = extract_youtube_urls(query_base, MAX_YOUTUBE_URLS);
+    let (cleaned_base, urls) = extract_youtube_urls(query_base, MAX_YOUTUBE_URLS);
     if urls.is_empty() {
         return None;
     }
-    let (query, _) = extract_youtube_urls(question, MAX_YOUTUBE_URLS);
+    let query = if query_base == question {
+        cleaned_base
+    } else {
+        extract_youtube_urls(question, MAX_YOUTUBE_URLS).0
+    };
     Some(GeminiYoutubeInput { query, urls })
 }
 

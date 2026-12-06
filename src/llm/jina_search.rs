@@ -60,7 +60,7 @@ fn parse_search_text(payload: &str, max_results: usize) -> Vec<SearchResult> {
 
     for raw_line in payload.lines() {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("![") {
+        if line.is_empty() || !line.starts_with('[') || line.starts_with("![") {
             continue;
         }
 

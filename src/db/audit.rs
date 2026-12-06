@@ -5,7 +5,11 @@ use crate::db::models::{LlmInvocationInsert, LlmRequestInsert, ModelTokenStat, T
 use anyhow::Result;
 use teloxide::types::Message;
 
-const TOKEN_TOTAL_EXPR: &str = "COALESCE(r.total_tokens, r.input_tokens + r.output_tokens, 0)";
+macro_rules! token_total_expr {
+    () => {
+        "COALESCE(r.total_tokens, r.input_tokens + r.output_tokens, 0)"
+    };
+}
 
 impl Database {
     pub async fn create_llm_invocation_from_message(
@@ -23,8 +27,9 @@ impl Database {
                 .as_ref()
                 .and_then(|user| i64::try_from(user.id.0).ok()),
             username: message.from.as_ref().map(|user| {
-                if !user.full_name().is_empty() {
-                    user.full_name()
+                let full_name = user.full_name();
+                if !full_name.is_empty() {
+                    full_name
                 } else {
                     user.username
                         .clone()
@@ -122,14 +127,16 @@ impl Database {
         chat_id: i64,
         user_id: i64,
     ) -> Result<i64> {
-        let query = format!(
-            "SELECT COALESCE(SUM({TOKEN_TOTAL_EXPR}), 0) AS total_tokens \
+        const QUERY: &str = concat!(
+            "SELECT COALESCE(SUM(",
+            token_total_expr!(),
+            "), 0) AS total_tokens \
              FROM llm_requests r \
              JOIN llm_invocations i ON i.id = r.invocation_id \
              WHERE i.chat_id = ? AND i.user_id = ?"
         );
 
-        sqlx::query_scalar::<_, i64>(&query)
+        sqlx::query_scalar::<_, i64>(QUERY)
             .bind(chat_id)
             .bind(user_id)
             .fetch_one(&self.pool)
@@ -143,31 +150,42 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<TokenUserStat>> {
         let limit = limit.clamp(1, 20);
-        let query = format!(
-            "SELECT \
-                 i.user_id AS user_id, \
+        const QUERY: &str = concat!(
+            "WITH top_users AS (\
+                 SELECT \
+                     i.chat_id AS chat_id, \
+                     i.user_id AS user_id, \
+                     MAX(i.username) AS fallback_username, \
+                     SUM(",
+            token_total_expr!(),
+            ") AS total_tokens \
+                 FROM llm_requests r \
+                 JOIN llm_invocations i ON i.id = r.invocation_id \
+                 WHERE i.chat_id = ? AND i.user_id IS NOT NULL \
+                 GROUP BY i.chat_id, i.user_id \
+                 ORDER BY total_tokens DESC, i.user_id ASC \
+                 LIMIT ?\
+             ) \
+             SELECT \
+                 t.user_id AS user_id, \
                  COALESCE( \
                      ( \
                          SELECT m.username \
                          FROM messages m \
-                         WHERE m.chat_id = i.chat_id \
-                           AND m.user_id = i.user_id \
+                         WHERE m.chat_id = t.chat_id \
+                           AND m.user_id = t.user_id \
                            AND m.username IS NOT NULL \
                          ORDER BY m.date DESC, m.message_id DESC \
                          LIMIT 1 \
                      ), \
-                     MAX(i.username) \
+                     t.fallback_username \
                  ) AS username, \
-                 SUM({TOKEN_TOTAL_EXPR}) AS total_tokens \
-             FROM llm_requests r \
-             JOIN llm_invocations i ON i.id = r.invocation_id \
-             WHERE i.chat_id = ? AND i.user_id IS NOT NULL \
-             GROUP BY i.chat_id, i.user_id \
-             ORDER BY total_tokens DESC, user_id ASC \
-             LIMIT ?"
+                 t.total_tokens AS total_tokens \
+             FROM top_users t \
+             ORDER BY t.total_tokens DESC, t.user_id ASC"
         );
 
-        sqlx::query_as::<_, TokenUserStat>(&query)
+        sqlx::query_as::<_, TokenUserStat>(QUERY)
             .bind(chat_id)
             .bind(limit)
             .fetch_all(&self.pool)
@@ -176,58 +194,71 @@ impl Database {
     }
 
     pub async fn select_global_token_total(&self) -> Result<i64> {
-        let query = format!(
-            "SELECT COALESCE(SUM({TOKEN_TOTAL_EXPR}), 0) AS total_tokens \
-             FROM llm_requests r"
+        const QUERY: &str = concat!(
+            "SELECT COALESCE(SUM(",
+            token_total_expr!(),
+            "), 0) AS total_tokens FROM llm_requests r"
         );
 
-        sqlx::query_scalar::<_, i64>(&query)
+        sqlx::query_scalar::<_, i64>(QUERY)
             .fetch_one(&self.pool)
             .await
             .map_err(Into::into)
     }
 
     pub async fn select_global_token_totals_by_model(&self) -> Result<Vec<ModelTokenStat>> {
-        let query = format!(
+        const QUERY: &str = concat!(
             "SELECT \
                  r.provider AS provider, \
                  r.model AS model, \
-                 SUM({TOKEN_TOTAL_EXPR}) AS total_tokens \
+                 SUM(",
+            token_total_expr!(),
+            ") AS total_tokens \
              FROM llm_requests r \
              GROUP BY r.provider, r.model \
              ORDER BY total_tokens DESC, provider ASC, model ASC"
         );
 
-        sqlx::query_as::<_, ModelTokenStat>(&query)
+        sqlx::query_as::<_, ModelTokenStat>(QUERY)
             .fetch_all(&self.pool)
             .await
             .map_err(Into::into)
     }
 
     pub async fn select_global_token_totals_by_user(&self) -> Result<Vec<TokenUserStat>> {
-        let query = format!(
-            "SELECT \
-                 i.user_id AS user_id, \
+        const QUERY: &str = concat!(
+            "WITH top_users AS (\
+                 SELECT \
+                     i.user_id AS user_id, \
+                     MAX(i.username) AS fallback_username, \
+                     SUM(",
+            token_total_expr!(),
+            ") AS total_tokens \
+                 FROM llm_requests r \
+                 JOIN llm_invocations i ON i.id = r.invocation_id \
+                 WHERE i.user_id IS NOT NULL \
+                 GROUP BY i.user_id \
+                 ORDER BY total_tokens DESC, i.user_id ASC\
+             ) \
+             SELECT \
+                 t.user_id AS user_id, \
                  COALESCE( \
                      ( \
                          SELECT m.username \
                          FROM messages m \
-                         WHERE m.user_id = i.user_id \
+                         WHERE m.user_id = t.user_id \
                            AND m.username IS NOT NULL \
                          ORDER BY m.date DESC, m.message_id DESC \
                          LIMIT 1 \
                      ), \
-                     MAX(i.username) \
+                     t.fallback_username \
                  ) AS username, \
-                 SUM({TOKEN_TOTAL_EXPR}) AS total_tokens \
-             FROM llm_requests r \
-             JOIN llm_invocations i ON i.id = r.invocation_id \
-             WHERE i.user_id IS NOT NULL \
-             GROUP BY i.user_id \
-             ORDER BY total_tokens DESC, user_id ASC"
+                 t.total_tokens AS total_tokens \
+             FROM top_users t \
+             ORDER BY t.total_tokens DESC, t.user_id ASC"
         );
 
-        sqlx::query_as::<_, TokenUserStat>(&query)
+        sqlx::query_as::<_, TokenUserStat>(QUERY)
             .fetch_all(&self.pool)
             .await
             .map_err(Into::into)

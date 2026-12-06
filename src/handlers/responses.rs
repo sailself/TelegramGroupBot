@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use anyhow::Result;
 use teloxide::prelude::*;
 use teloxide::types::{MessageId, ParseMode};
@@ -11,7 +13,7 @@ use crate::handlers::content::create_telegraph_answer;
 use crate::state::AppState;
 use crate::utils::markdown::{markdown_to_plain_text, markdown_to_telegram_html};
 use crate::utils::telegram::retry_telegram;
-use crate::utils::text::{escape_html, truncate_to_chars};
+use crate::utils::text::{push_escaped_html, truncate_to_chars};
 
 /// Edit a message, retrying only transient Telegram failures. Permanent
 /// rejections (bad markup, unmodified text) surface immediately so callers
@@ -57,24 +59,41 @@ impl ResponseContent {
         self
     }
     fn plain_text(&self, include_link_destinations: bool) -> String {
-        let mut body = markdown_to_plain_text(&self.markdown, include_link_destinations);
+        let rendered = markdown_to_plain_text(&self.markdown, include_link_destinations);
+        let extra = self.notice.as_ref().map_or(0, |n| n.len() + 2)
+            + self.model_label.as_ref().map_or(0, |l| l.len() + 9);
+        if extra == 0 {
+            return rendered;
+        }
+        let mut out = String::with_capacity(rendered.len() + extra);
         if let Some(notice) = &self.notice {
-            body.insert_str(0, &format!("{notice}\n\n"));
+            out.push_str(notice);
+            out.push_str("\n\n");
         }
+        out.push_str(&rendered);
         if let Some(label) = &self.model_label {
-            body.push_str(&format!("\n\nModel: {label}"));
+            let _ = write!(out, "\n\nModel: {label}");
         }
-        body
+        out
     }
     fn html(&self) -> String {
-        let mut body = markdown_to_telegram_html(&self.markdown);
+        let rendered = markdown_to_telegram_html(&self.markdown);
+        let extra = self.notice.as_ref().map_or(0, |n| n.len() + 16)
+            + self.model_label.as_ref().map_or(0, |l| l.len() + 16);
+        if extra == 0 {
+            return rendered;
+        }
+        let mut out = String::with_capacity(rendered.len() + extra);
         if let Some(notice) = &self.notice {
-            body.insert_str(0, &format!("{}\n\n", escape_html(notice)));
+            push_escaped_html(&mut out, notice);
+            out.push_str("\n\n");
         }
+        out.push_str(&rendered);
         if let Some(label) = &self.model_label {
-            body.push_str(&format!("\n\nModel: {}", escape_html(label)));
+            out.push_str("\n\nModel: ");
+            push_escaped_html(&mut out, label);
         }
-        body
+        out
     }
 }
 
@@ -138,13 +157,14 @@ where
         )
         .await
         {
-            let mut link = format!(
-                "I have too much to say. <a href=\"{}\">View it here</a>",
-                escape_html(&url)
-            );
+            let mut link = String::with_capacity(url.len() + 72);
             if let Some(notice) = &response.notice {
-                link.insert_str(0, &format!("{}\n\n", escape_html(notice)));
+                push_escaped_html(&mut link, notice);
+                link.push_str("\n\n");
             }
+            link.push_str("I have too much to say. <a href=\"");
+            push_escaped_html(&mut link, &url);
+            link.push_str("\">View it here</a>");
             edit(link, Some(ParseMode::Html)).await?;
         } else {
             edit(
@@ -173,8 +193,9 @@ fn incoming_message_insert(message: &Message) -> MessageInsert {
         .or_else(|| message.caption().map(|value| value.to_string()));
 
     let username = if let Some(user) = message.from.as_ref() {
-        if !user.full_name().is_empty() {
-            user.full_name()
+        let full_name = user.full_name();
+        if !full_name.is_empty() {
+            full_name
         } else if let Some(username) = &user.username {
             username.clone()
         } else {

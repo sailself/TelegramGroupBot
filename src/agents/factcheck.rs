@@ -9,10 +9,11 @@ use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::agents::common::{
-    call_step_json, map_bounded, ModelAnswer, PipelineOutcome, ProgressHook, WEB_RESULTS_PER_QUERY,
+    call_step_json, fence, map_bounded, ModelAnswer, PipelineOutcome, ProgressHook,
+    WEB_RESULTS_PER_QUERY,
 };
 use crate::agents::step::{resolve_step_model, StepModel, WallClock};
-use crate::config::{ThirdPartyProvider, CONFIG};
+use crate::config::CONFIG;
 use crate::llm::media::{MediaFile, MediaSummary};
 use crate::llm::resolved_model::ResolvedTextModel;
 use crate::llm::text_model::call_resolved_text_model;
@@ -22,7 +23,7 @@ use crate::prompts::{
     FACTCHECK_CLAIM_EXTRACTION_PROMPT, FACTCHECK_SYNTHESIS_PROMPT, LANGUAGE_POLICY,
 };
 use crate::utils::progress::ProgressReporter;
-use crate::utils::text::{neutralize_closing_tag, truncate_for_log};
+use crate::utils::text::truncate_for_log;
 
 const EVIDENCE_BLOCK_MAX_CHARS: usize = 2_000;
 const EXTRACTION_INPUT_MAX_CHARS: usize = 24_000;
@@ -134,12 +135,11 @@ async fn extraction_model(final_model: &ResolvedTextModel, has_media: bool) -> R
     }
 
     let config = final_model.config().expect("third-party config").clone();
-    let reasoning_override = matches!(
-        config.provider,
-        ThirdPartyProvider::OpenAI | ThirdPartyProvider::OpenAICodex
-    )
-    .then(|| CONFIG.agents.step_reasoning.trim().to_string())
-    .filter(|value| !value.is_empty());
+    let configured_reasoning = Some(CONFIG.agents.step_reasoning.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let reasoning_override =
+        crate::agents::step::responses_reasoning(&config, configured_reasoning);
     Ok(StepModel::ThirdParty {
         config,
         reasoning_override,
@@ -324,24 +324,18 @@ fn build_synthesis_prompt(telegram_user_language_hint: Option<&str>) -> String {
 fn build_synthesis_input(statement: &str, evidence: &[ClaimEvidence]) -> String {
     let mut sections = Vec::with_capacity(evidence.len());
     for (index, claim_evidence) in evidence.iter().enumerate() {
-        let claim = neutralize_closing_tag(&claim_evidence.claim, "claim_evidence");
-        let blocks = claim_evidence
-            .evidence_blocks
-            .iter()
-            .map(|block| neutralize_closing_tag(block, "claim_evidence"))
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let blocks = claim_evidence.evidence_blocks.join("\n\n");
         sections.push(format!(
             "Claim {}: {}\nEvidence:\n{}",
             index + 1,
-            claim,
+            claim_evidence.claim,
             blocks
         ));
     }
 
     format!(
-        "{statement}\n\n<claim_evidence>\n{}\n</claim_evidence>",
-        sections.join("\n\n---\n\n")
+        "{statement}\n\n{}",
+        fence("claim_evidence", &sections.join("\n\n---\n\n"))
     )
 }
 

@@ -1,116 +1,123 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use std::sync::LazyLock;
 use teloxide::prelude::*;
 use teloxide::types::ReplyParameters;
 use tracing::{info, warn};
 
 use crate::config::CONFIG;
 
-static RATE_LIMITS: LazyLock<Mutex<HashMap<i64, Instant>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static WHITELIST_CACHE: LazyLock<Mutex<Option<HashSet<i64>>>> = LazyLock::new(|| Mutex::new(None));
-static WHITELIST_LOADED: AtomicBool = AtomicBool::new(false);
-
-fn prune_rate_limits(limits: &mut HashMap<i64, Instant>, now: Instant) {
-    let ttl = Duration::from_secs(CONFIG.access.rate_limit_seconds.saturating_mul(4).max(60));
-    limits.retain(|_, last_seen| now.duration_since(*last_seen) <= ttl);
+struct RateLimitState {
+    last_seen: HashMap<i64, Instant>,
+    last_prune: Instant,
 }
 
-pub fn is_rate_limited(user_id: i64) -> bool {
-    let mut limits = RATE_LIMITS.lock();
-    let now = Instant::now();
-    prune_rate_limits(&mut limits, now);
+static RATE_LIMITS: LazyLock<Mutex<RateLimitState>> = LazyLock::new(|| {
+    Mutex::new(RateLimitState {
+        last_seen: HashMap::new(),
+        last_prune: Instant::now(),
+    })
+});
+static WHITELIST_CACHE: OnceLock<Option<HashSet<i64>>> = OnceLock::new();
+static ACCESS_CONTROLLED_COMMANDS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    CONFIG
+        .access
+        .access_controlled_commands
+        .iter()
+        .map(|entry| normalize_command_name(entry))
+        .filter(|entry| !entry.is_empty())
+        .collect()
+});
 
-    if let Some(last) = limits.get(&user_id) {
-        if now.duration_since(*last) < Duration::from_secs(CONFIG.access.rate_limit_seconds) {
+pub fn is_rate_limited(user_id: i64) -> bool {
+    let mut state = RATE_LIMITS.lock();
+    let now = Instant::now();
+    let window = Duration::from_secs(CONFIG.access.rate_limit_seconds);
+    let ttl = Duration::from_secs(CONFIG.access.rate_limit_seconds.saturating_mul(4).max(60));
+
+    if state.last_seen.len() >= 128 && now.duration_since(state.last_prune) >= ttl {
+        state
+            .last_seen
+            .retain(|_, last_seen| now.duration_since(*last_seen) <= ttl);
+        state.last_prune = now;
+    }
+
+    if let Some(last) = state.last_seen.get(&user_id) {
+        if now.duration_since(*last) < window {
             return true;
         }
     }
 
-    limits.insert(user_id, now);
+    state.last_seen.insert(user_id, now);
     false
 }
 
+fn whitelist() -> Option<&'static HashSet<i64>> {
+    WHITELIST_CACHE
+        .get_or_init(|| {
+            let path = &CONFIG.access.whitelist_file_path;
+            match std::fs::read_to_string(path) {
+                Ok(content) => {
+                    let ids = content
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                        .filter_map(|line| match line.parse::<i64>() {
+                            Ok(id) => Some(id),
+                            Err(_) => {
+                                warn!("Ignoring invalid whitelist entry '{}'", line);
+                                None
+                            }
+                        })
+                        .collect::<HashSet<_>>();
+                    info!("Loaded whitelist file {}", path);
+                    Some(ids)
+                }
+                Err(err) => {
+                    warn!(
+                        "Whitelist file {} not found or failed to read: {}",
+                        path, err
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 pub fn load_whitelist() {
-    if WHITELIST_LOADED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-
-    let path = &CONFIG.access.whitelist_file_path;
-    let file = std::fs::read_to_string(path);
-    let mut cache = WHITELIST_CACHE.lock();
-
-    match file {
-        Ok(content) => {
-            let ids = content
-                .lines()
-                .map(|line| line.trim())
-                .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                .filter_map(|line| match line.parse::<i64>() {
-                    Ok(id) => Some(id),
-                    Err(_) => {
-                        warn!("Ignoring invalid whitelist entry '{}'", line);
-                        None
-                    }
-                })
-                .collect::<HashSet<_>>();
-            *cache = Some(ids);
-            info!("Loaded whitelist file {}", path);
-        }
-        Err(err) => {
-            warn!(
-                "Whitelist file {} not found or failed to read: {}",
-                path, err
-            );
-            *cache = None;
-        }
-    }
+    let _ = whitelist();
 }
 
-pub fn is_user_whitelisted(user_id: i64) -> bool {
-    if !WHITELIST_LOADED.load(Ordering::SeqCst) {
-        load_whitelist();
-    }
-    let cache = WHITELIST_CACHE.lock();
-    match &*cache {
+pub(crate) fn message_user_id(message: &Message) -> i64 {
+    message
+        .from
+        .as_ref()
+        .and_then(|user| i64::try_from(user.id.0).ok())
+        .unwrap_or_default()
+}
+
+fn is_access_allowed(user_id: i64, chat_id: i64) -> bool {
+    match whitelist() {
         None => true,
-        Some(list) => list.contains(&user_id),
+        Some(list) => list.contains(&user_id) || list.contains(&chat_id),
     }
-}
-
-pub fn is_chat_whitelisted(chat_id: i64) -> bool {
-    if !WHITELIST_LOADED.load(Ordering::SeqCst) {
-        load_whitelist();
-    }
-    let cache = WHITELIST_CACHE.lock();
-    match &*cache {
-        None => true,
-        Some(list) => list.contains(&chat_id),
-    }
-}
-
-pub fn is_access_allowed(user_id: i64, chat_id: i64) -> bool {
-    is_user_whitelisted(user_id) || is_chat_whitelisted(chat_id)
 }
 
 fn normalize_command_name(command: &str) -> String {
     command.trim().trim_start_matches('/').to_ascii_lowercase()
 }
 
-pub fn requires_access_control(command: &str) -> bool {
-    if CONFIG.access.access_controlled_commands.is_empty() {
+fn requires_access_control(command: &str) -> bool {
+    if ACCESS_CONTROLLED_COMMANDS.is_empty() {
         return false;
     }
-    let command = normalize_command_name(command);
-    CONFIG
-        .access
-        .access_controlled_commands
+    let command = command.trim().trim_start_matches('/');
+    ACCESS_CONTROLLED_COMMANDS
         .iter()
-        .any(|entry| normalize_command_name(entry) == command)
+        .any(|entry| entry.eq_ignore_ascii_case(command))
 }
 
 pub async fn check_access_control(bot: &Bot, message: &Message, command: &str) -> bool {
@@ -118,11 +125,7 @@ pub async fn check_access_control(bot: &Bot, message: &Message, command: &str) -
         return true;
     }
 
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok())
-        .unwrap_or_default();
+    let user_id = message_user_id(message);
     let chat_id = message.chat.id.0;
 
     if !is_access_allowed(user_id, chat_id) {
@@ -139,8 +142,149 @@ pub async fn check_access_control(bot: &Bot, message: &Message, command: &str) -
     true
 }
 
+pub(crate) async fn check_rate_limited(bot: &Bot, message: &Message, user_id: i64) -> bool {
+    if !is_rate_limited(user_id) {
+        return false;
+    }
+    let _ = bot
+        .send_message(
+            message.chat.id,
+            "Rate limit exceeded. Please wait a moment before trying again.",
+        )
+        .reply_parameters(ReplyParameters::new(message.id))
+        .await;
+    true
+}
+
+pub(crate) async fn check_command_access_and_rate_limit(
+    bot: &Bot,
+    message: &Message,
+    command: &str,
+) -> Option<i64> {
+    if !check_access_control(bot, message, command).await {
+        return None;
+    }
+
+    let user_id = message_user_id(message);
+    if check_rate_limited(bot, message, user_id).await {
+        return None;
+    }
+
+    Some(user_id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexAdminAccessDecision {
+    Allowed,
+    WhitelistUnavailable,
+    PrivateChatRequired,
+    MissingUser,
+    UserNotWhitelisted,
+}
+
+fn codex_admin_access_decision(
+    whitelist: Option<&HashSet<i64>>,
+    user_id: Option<i64>,
+    is_private_chat: bool,
+) -> CodexAdminAccessDecision {
+    let Some(whitelist) = whitelist else {
+        return CodexAdminAccessDecision::WhitelistUnavailable;
+    };
+    if !is_private_chat {
+        return CodexAdminAccessDecision::PrivateChatRequired;
+    }
+    let Some(user_id) = user_id else {
+        return CodexAdminAccessDecision::MissingUser;
+    };
+    if !whitelist.contains(&user_id) {
+        return CodexAdminAccessDecision::UserNotWhitelisted;
+    }
+    CodexAdminAccessDecision::Allowed
+}
+
+pub async fn check_codex_admin_access(bot: &Bot, message: &Message, command: &str) -> bool {
+    let user_id = message
+        .from
+        .as_ref()
+        .and_then(|user| i64::try_from(user.id.0).ok());
+    let decision = codex_admin_access_decision(whitelist(), user_id, message.chat.is_private());
+
+    let denial_message = match decision {
+        CodexAdminAccessDecision::Allowed => return true,
+        CodexAdminAccessDecision::WhitelistUnavailable => {
+            "Codex admin commands are unavailable because no whitelist is configured. Add your user ID to the whitelist file and try again in a private chat."
+        }
+        CodexAdminAccessDecision::PrivateChatRequired => {
+            "For security, Codex account commands can only be used in a private chat with the bot."
+        }
+        CodexAdminAccessDecision::MissingUser | CodexAdminAccessDecision::UserNotWhitelisted => {
+            "This Codex command is restricted to whitelisted administrators."
+        }
+    };
+
+    let _ = bot
+        .send_message(message.chat.id, denial_message)
+        .reply_parameters(ReplyParameters::new(message.id))
+        .await;
+    warn!("Codex admin command '{}' denied: {:?}", command, decision);
+    false
+}
+
+/// Whether `user_id` may run the admin `command` from `chat_id`. Most admin
+/// commands accept a whitelisted chat, but `/diagnose` exposes log tails,
+/// account details and file paths, so it requires the *user* to be
+/// whitelisted; membership in a whitelisted group is not enough.
+fn admin_access_decision(
+    whitelist: &HashSet<i64>,
+    user_id: i64,
+    chat_id: i64,
+    command: &str,
+) -> bool {
+    let user_listed = user_id != 0 && whitelist.contains(&user_id);
+    if command
+        .trim()
+        .trim_start_matches('/')
+        .eq_ignore_ascii_case("diagnose")
+    {
+        return user_listed;
+    }
+    user_listed || whitelist.contains(&chat_id)
+}
+
+pub async fn check_admin_access(bot: &Bot, message: &Message, command: &str) -> bool {
+    let Some(whitelist) = whitelist() else {
+        let _ = bot
+            .send_message(
+                message.chat.id,
+                "Admin command is unavailable because no whitelist is configured. Add trusted user/chat IDs to the whitelist file and try again.",
+            )
+            .reply_parameters(ReplyParameters::new(message.id))
+            .await;
+        warn!(
+            "Admin command '{}' denied because whitelist file is unavailable",
+            command
+        );
+        return false;
+    };
+
+    let user_id = message_user_id(message);
+    let chat_id = message.chat.id.0;
+
+    if !admin_access_decision(whitelist, user_id, chat_id, command) {
+        let _ = bot
+            .send_message(
+                message.chat.id,
+                "This command is restricted to administrators.",
+            )
+            .reply_parameters(ReplyParameters::new(message.id))
+            .await;
+        return false;
+    }
+
+    true
+}
+
 #[cfg(test)]
-#[allow(clippy::items_after_test_module)]
 mod tests {
     use std::collections::HashSet;
 
@@ -226,135 +370,4 @@ mod tests {
             CodexAdminAccessDecision::WhitelistUnavailable
         );
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CodexAdminAccessDecision {
-    Allowed,
-    WhitelistUnavailable,
-    PrivateChatRequired,
-    MissingUser,
-    UserNotWhitelisted,
-}
-
-fn codex_admin_access_decision(
-    whitelist: Option<&HashSet<i64>>,
-    user_id: Option<i64>,
-    is_private_chat: bool,
-) -> CodexAdminAccessDecision {
-    let Some(whitelist) = whitelist else {
-        return CodexAdminAccessDecision::WhitelistUnavailable;
-    };
-    if !is_private_chat {
-        return CodexAdminAccessDecision::PrivateChatRequired;
-    }
-    let Some(user_id) = user_id else {
-        return CodexAdminAccessDecision::MissingUser;
-    };
-    if !whitelist.contains(&user_id) {
-        return CodexAdminAccessDecision::UserNotWhitelisted;
-    }
-    CodexAdminAccessDecision::Allowed
-}
-
-pub async fn check_codex_admin_access(bot: &Bot, message: &Message, command: &str) -> bool {
-    if !WHITELIST_LOADED.load(Ordering::SeqCst) {
-        load_whitelist();
-    }
-
-    let whitelist = {
-        let cache = WHITELIST_CACHE.lock();
-        cache.clone()
-    };
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok());
-    let decision =
-        codex_admin_access_decision(whitelist.as_ref(), user_id, message.chat.is_private());
-
-    let denial_message = match decision {
-        CodexAdminAccessDecision::Allowed => return true,
-        CodexAdminAccessDecision::WhitelistUnavailable => {
-            "Codex admin commands are unavailable because no whitelist is configured. Add your user ID to the whitelist file and try again in a private chat."
-        }
-        CodexAdminAccessDecision::PrivateChatRequired => {
-            "For security, Codex account commands can only be used in a private chat with the bot."
-        }
-        CodexAdminAccessDecision::MissingUser | CodexAdminAccessDecision::UserNotWhitelisted => {
-            "This Codex command is restricted to whitelisted administrators."
-        }
-    };
-
-    let _ = bot
-        .send_message(message.chat.id, denial_message)
-        .reply_parameters(ReplyParameters::new(message.id))
-        .await;
-    warn!("Codex admin command '{}' denied: {:?}", command, decision);
-    false
-}
-
-/// Whether `user_id` may run the admin `command` from `chat_id`. Most admin
-/// commands accept a whitelisted chat, but `/diagnose` exposes log tails,
-/// account details and file paths, so it requires the *user* to be
-/// whitelisted; membership in a whitelisted group is not enough.
-fn admin_access_decision(
-    whitelist: &HashSet<i64>,
-    user_id: i64,
-    chat_id: i64,
-    command: &str,
-) -> bool {
-    let user_listed = user_id != 0 && whitelist.contains(&user_id);
-    if normalize_command_name(command) == "diagnose" {
-        return user_listed;
-    }
-    user_listed || whitelist.contains(&chat_id)
-}
-
-pub async fn check_admin_access(bot: &Bot, message: &Message, command: &str) -> bool {
-    if !WHITELIST_LOADED.load(Ordering::SeqCst) {
-        load_whitelist();
-    }
-
-    let whitelist = {
-        let cache = WHITELIST_CACHE.lock();
-        cache.clone()
-    };
-
-    let Some(whitelist) = whitelist else {
-        let _ = bot
-            .send_message(
-                message.chat.id,
-                "Admin command is unavailable because no whitelist is configured. Add trusted user/chat IDs to the whitelist file and try again.",
-            )
-            .reply_parameters(ReplyParameters::new(message.id))
-            .await;
-        warn!(
-            "Admin command '{}' denied because whitelist file is unavailable",
-            command
-        );
-        return false;
-    };
-
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok())
-        .unwrap_or_default();
-    let chat_id = message.chat.id.0;
-
-    let allowed = admin_access_decision(&whitelist, user_id, chat_id, command);
-
-    if !allowed {
-        let _ = bot
-            .send_message(
-                message.chat.id,
-                "This command is restricted to administrators.",
-            )
-            .reply_parameters(ReplyParameters::new(message.id))
-            .await;
-        return false;
-    }
-
-    true
 }

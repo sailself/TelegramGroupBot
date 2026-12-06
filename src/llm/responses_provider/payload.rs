@@ -138,7 +138,7 @@ pub(super) fn build_responses_system_prompt(
 
 pub(super) fn build_responses_user_input(
     user_content: &str,
-    image_data_list: &[Vec<u8>],
+    image_data_list: &[&[u8]],
 ) -> Vec<Value> {
     let mut content = vec![json!({
         "type": "input_text",

@@ -1,5 +1,6 @@
 //! Admin diagnostics: `/status` and `/diagnose`.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::Result;
@@ -29,13 +30,14 @@ fn bool_label(value: bool) -> &'static str {
 
 /// Replace every non-empty secret in `secrets` with a placeholder.
 fn redact_secrets(text: &str, secrets: &[String]) -> String {
-    secrets
-        .iter()
-        .map(|secret| secret.trim())
-        .filter(|secret| !secret.is_empty())
-        .fold(text.to_string(), |acc, secret| {
-            acc.replace(secret, "[REDACTED]")
-        })
+    let mut result: Option<String> = None;
+    for secret in secrets.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let current = result.as_deref().unwrap_or(text);
+        if current.contains(secret) {
+            result = Some(current.replace(secret, "[REDACTED]"));
+        }
+    }
+    result.unwrap_or_else(|| text.to_string())
 }
 
 fn redact_sensitive_text(text: &str) -> String {
@@ -48,16 +50,20 @@ fn redact_sensitive_text(text: &str) -> String {
     redact_secrets(text, &secrets)
 }
 
-fn append_log_tail(report: &mut String, base_name: &str, title: &str, max_lines: usize) {
-    report.push_str(&format!("\n{title}\n"));
-    match read_recent_log_lines(base_name, max_lines) {
+async fn append_log_tail(report: &mut String, base_name: &str, title: &str, max_lines: usize) {
+    let _ = writeln!(report, "\n{title}");
+    let base = base_name.to_string();
+    let tail_result = tokio::task::spawn_blocking(move || read_recent_log_lines(&base, max_lines))
+        .await
+        .map_err(|err| std::io::Error::other(format!("log tail task panicked: {err}")))
+        .and_then(|res| res);
+    match tail_result {
         Ok(Some(tail)) => {
-            report.push_str(&format!("source: {}\n", tail.path.display()));
+            let _ = writeln!(report, "source: {}", tail.path.display());
             if tail.lines.is_empty() {
                 report.push_str("(no lines available)\n");
             } else {
                 for line in tail.lines {
-                    let line = redact_sensitive_text(&line);
                     report.push_str(&line);
                     report.push('\n');
                 }
@@ -67,7 +73,7 @@ fn append_log_tail(report: &mut String, base_name: &str, title: &str, max_lines:
             report.push_str("No matching log files found.\n");
         }
         Err(err) => {
-            report.push_str(&format!("Failed to read log tail: {err}\n"));
+            let _ = writeln!(report, "Failed to read log tail: {err}");
         }
     }
 }
@@ -142,190 +148,195 @@ async fn build_status_report(state: &AppState) -> String {
     let whitelist_ready = whitelist_path.exists();
     let logs_ready = Path::new("logs").exists();
 
-    let mut report = String::new();
+    let mut report = String::with_capacity(2048);
     report.push_str("Status snapshot\n");
-    report.push_str(&format!("time_utc: {}\n", Utc::now().to_rfc3339()));
-    report.push_str(&format!("db: {db_status}\n"));
+    let _ = writeln!(report, "time_utc: {}", Utc::now().to_rfc3339());
+    let _ = writeln!(report, "db: {db_status}");
     if let Some(detail) = db_detail {
-        report.push_str(&format!("db_error: {}\n", detail));
+        let _ = writeln!(report, "db_error: {detail}");
     }
-    report.push_str(&format!(
-        "db_queue: pending={} available={} max={}\n",
-        queue_pending, queue_available, queue_max
-    ));
-    report.push_str(&format!(
-        "db_search_ready: {}\n",
+    let _ = writeln!(
+        report,
+        "db_queue: pending={queue_pending} available={queue_available} max={queue_max}"
+    );
+    let _ = writeln!(
+        report,
+        "db_search_ready: {}",
         bool_label(state.db.is_search_ready())
-    ));
-    report.push_str(&format!(
-        "db_max_connections: {}\n",
-        CONFIG.db.max_connections
-    ));
-    report.push_str(&format!(
-        "heavy_commands: active={} waiting={} max={}\n",
-        heavy_active, heavy_waiting, CONFIG.limits.heavy_command_max_concurrency
-    ));
-    report.push_str(&format!(
-        "pending_requests: q={} image={} agent_model={} codex_model={} codex_reasoning={}\n",
-        pending_q_requests,
-        pending_image_requests,
-        pending_agent_model_requests,
-        pending_codex_model_requests,
-        pending_codex_reasoning_requests
-    ));
-    report.push_str(&format!("media_groups_cached: {}\n", media_group_count));
-    report.push_str(&format!(
-        "gemini_configured: {}\n",
+    );
+    let _ = writeln!(report, "db_max_connections: {}", CONFIG.db.max_connections);
+    let _ = writeln!(
+        report,
+        "heavy_commands: active={heavy_active} waiting={heavy_waiting} max={}",
+        CONFIG.limits.heavy_command_max_concurrency
+    );
+    let _ = writeln!(
+        report,
+        "pending_requests: q={pending_q_requests} image={pending_image_requests} agent_model={pending_agent_model_requests} codex_model={pending_codex_model_requests} codex_reasoning={pending_codex_reasoning_requests}"
+    );
+    let _ = writeln!(report, "media_groups_cached: {media_group_count}");
+    let _ = writeln!(
+        report,
+        "gemini_configured: {}",
         bool_label(!CONFIG.gemini.api_key.trim().is_empty())
-    ));
-    report.push_str(&format!(
-        "tldr_infographic_enabled: {}\n",
+    );
+    let _ = writeln!(
+        report,
+        "tldr_infographic_enabled: {}",
         bool_label(CONFIG.agents.enable_tldr_infographic)
-    ));
-    report.push_str(&format!(
-        "openrouter_ready: {}\n",
-        bool_label(openrouter_ready)
-    ));
-    report.push_str(&format!("nvidia_ready: {}\n", bool_label(nvidia_ready)));
-    report.push_str(&format!("ollama_ready: {}\n", bool_label(ollama_ready)));
-    report.push_str(&format!("openai_ready: {}\n", bool_label(openai_ready)));
-    report.push_str(&format!(
-        "img2_ready: {}\n",
+    );
+    let _ = writeln!(report, "openrouter_ready: {}", bool_label(openrouter_ready));
+    let _ = writeln!(report, "nvidia_ready: {}", bool_label(nvidia_ready));
+    let _ = writeln!(report, "ollama_ready: {}", bool_label(ollama_ready));
+    let _ = writeln!(report, "openai_ready: {}", bool_label(openai_ready));
+    let _ = writeln!(
+        report,
+        "img2_ready: {}",
         bool_label(crate::llm::img2_image::img2_available())
-    ));
-    report.push_str(&format!(
-        "img2_health_url: {}\n",
+    );
+    let _ = writeln!(
+        report,
+        "img2_health_url: {}",
         crate::llm::img2_image::img2_health_url()
-    ));
-    report.push_str(&format!("img2_media_dir: {}\n", CONFIG.img2.media_dir));
+    );
+    let _ = writeln!(report, "img2_media_dir: {}", CONFIG.img2.media_dir);
     report.push_str(&format_vid2_diagnostics(&CONFIG));
-    report.push_str(&format!(
-        "openai_codex_ready: {}\n",
-        bool_label(codex_ready)
-    ));
-    report.push_str(&format!(
-        "openai_codex_quota_hold: {}\n",
-        match crate::llm::codex_quota::active_limit() {
-            Some(limit) => format!(
-                "until unix time {} (about {})",
+    let _ = writeln!(report, "openai_codex_ready: {}", bool_label(codex_ready));
+    match crate::llm::codex_quota::active_limit() {
+        Some(limit) => {
+            let _ = writeln!(
+                report,
+                "openai_codex_quota_hold: until unix time {} (about {})",
                 limit.until,
                 limit.wait_label(crate::utils::timing::now_unix_seconds())
-            ),
-            None => "none".to_string(),
+            );
         }
-    ));
-    report.push_str(&format!(
-        "openai_codex_auth_file: {}\n",
-        CONFIG.codex.auth_path
-    ));
-    report.push_str(&format!(
-        "openai_codex_auth_present: {}\n",
+        None => report.push_str("openai_codex_quota_hold: none\n"),
+    }
+    let _ = writeln!(report, "openai_codex_auth_file: {}", CONFIG.codex.auth_path);
+    let _ = writeln!(
+        report,
+        "openai_codex_auth_present: {}",
         bool_label(codex_auth.auth_file_exists)
-    ));
+    );
     if let Some(auth_mode) = codex_auth.auth_mode {
-        report.push_str(&format!("openai_codex_auth_mode: {}\n", auth_mode));
+        let _ = writeln!(report, "openai_codex_auth_mode: {auth_mode}");
     }
     if let Some(plan_type) = codex_auth.plan_type {
-        report.push_str(&format!("openai_codex_plan_type: {}\n", plan_type));
+        let _ = writeln!(report, "openai_codex_plan_type: {plan_type}");
     }
     if let Some(account_id) = codex_auth.account_id {
-        report.push_str(&format!("openai_codex_account_id: {}\n", account_id));
+        let _ = writeln!(report, "openai_codex_account_id: {account_id}");
     }
     if let Some(email) = codex_auth.email {
-        report.push_str(&format!("openai_codex_email: {}\n", email));
+        let _ = writeln!(report, "openai_codex_email: {email}");
     }
     if let Some(last_refresh) = codex_auth.last_refresh {
-        report.push_str(&format!(
-            "openai_codex_last_refresh: {}\n",
+        let _ = writeln!(
+            report,
+            "openai_codex_last_refresh: {}",
             last_refresh.to_rfc3339()
-        ));
+        );
     }
-    report.push_str(&format!(
-        "openai_codex_model_file: {}\n",
+    let _ = writeln!(
+        report,
+        "openai_codex_model_file: {}",
         CONFIG.codex.model_path
-    ));
-    report.push_str(&format!(
-        "openai_codex_client_version: {}\n",
+    );
+    let _ = writeln!(
+        report,
+        "openai_codex_client_version: {}",
         CONFIG.codex.client_version
-    ));
-    report.push_str(&format!(
-        "openai_codex_web_search_mode: {}\n",
+    );
+    let _ = writeln!(
+        report,
+        "openai_codex_web_search_mode: {}",
         CONFIG.codex.web_search_mode
-    ));
+    );
     if !CONFIG.codex.web_search_context_size.trim().is_empty() {
-        report.push_str(&format!(
-            "openai_codex_web_search_context_size: {}\n",
+        let _ = writeln!(
+            report,
+            "openai_codex_web_search_context_size: {}",
             CONFIG.codex.web_search_context_size
-        ));
+        );
     }
     if !CONFIG.codex.web_search_allowed_domains.is_empty() {
-        report.push_str(&format!(
-            "openai_codex_web_search_allowed_domains: {}\n",
+        let _ = writeln!(
+            report,
+            "openai_codex_web_search_allowed_domains: {}",
             CONFIG.codex.web_search_allowed_domains.join(", ")
-        ));
+        );
     }
     if let Some(model) = codex_selected_model {
-        report.push_str(&format!(
-            "openai_codex_selected_model: {} ({})\n",
+        let _ = writeln!(
+            report,
+            "openai_codex_selected_model: {} ({})",
             model.display_name, model.slug
-        ));
-        report.push_str(&format!(
-            "openai_codex_selected_model_supports_native_search: {}\n",
+        );
+        let _ = writeln!(
+            report,
+            "openai_codex_selected_model_supports_native_search: {}",
             bool_label(model.supports_search_tool)
-        ));
+        );
         if let Some(level) = model.selected_reasoning_level {
-            report.push_str(&format!("openai_codex_reasoning_override: {}\n", level));
+            let _ = writeln!(report, "openai_codex_reasoning_override: {level}");
         } else if let Some(level) = model.default_reasoning_level {
-            report.push_str(&format!("openai_codex_reasoning_default: {}\n", level));
+            let _ = writeln!(report, "openai_codex_reasoning_default: {level}");
         }
     }
-    report.push_str(&format!(
-        "openai_codex_login_pending: {}\n",
+    let _ = writeln!(
+        report,
+        "openai_codex_login_pending: {}",
         bool_label(active_codex_login.is_some())
-    ));
+    );
     if let Some(login) = active_codex_login {
-        report.push_str(&format!(
-            "openai_codex_login_user_id: {}\n",
+        let _ = writeln!(
+            report,
+            "openai_codex_login_user_id: {}",
             login.admin_user_id
-        ));
-        report.push_str(&format!("openai_codex_login_chat_id: {}\n", login.chat_id));
-        report.push_str(&format!(
-            "openai_codex_login_started_at: {}\n",
+        );
+        let _ = writeln!(report, "openai_codex_login_chat_id: {}", login.chat_id);
+        let _ = writeln!(
+            report,
+            "openai_codex_login_started_at: {}",
             login.started_at
-        ));
-        report.push_str(&format!(
-            "openai_codex_login_status_message_id: {}\n",
+        );
+        let _ = writeln!(
+            report,
+            "openai_codex_login_status_message_id: {}",
             login.status_message_id
-        ));
+        );
     }
-    report.push_str(&format!(
-        "third_party_models_config_path: {}\n",
+    let _ = writeln!(
+        report,
+        "third_party_models_config_path: {}",
         CONFIG.models.third_party_models_config_path.display()
-    ));
-    report.push_str(&format!(
-        "third_party_models_count: {}\n",
+    );
+    let _ = writeln!(
+        report,
+        "third_party_models_count: {}",
         runtime_model_count()
-    ));
-    report.push_str(&format!(
-        "web_search_enabled: {}\n",
+    );
+    let _ = writeln!(
+        report,
+        "web_search_enabled: {}",
         bool_label(is_search_enabled())
-    ));
-    report.push_str(&format!(
-        "web_search_providers_order: {}\n",
+    );
+    let _ = writeln!(
+        report,
+        "web_search_providers_order: {}",
         CONFIG.search.providers.join(", ")
-    ));
-    report.push_str(&format!("brave_ready: {}\n", bool_label(brave_ready)));
-    report.push_str(&format!("exa_ready: {}\n", bool_label(exa_ready)));
-    report.push_str(&format!("jina_ready: {}\n", bool_label(jina_ready)));
-    report.push_str(&format!(
-        "whitelist_file: {}\n",
+    );
+    let _ = writeln!(report, "brave_ready: {}", bool_label(brave_ready));
+    let _ = writeln!(report, "exa_ready: {}", bool_label(exa_ready));
+    let _ = writeln!(report, "jina_ready: {}", bool_label(jina_ready));
+    let _ = writeln!(
+        report,
+        "whitelist_file: {}",
         CONFIG.access.whitelist_file_path
-    ));
-    report.push_str(&format!(
-        "whitelist_present: {}\n",
-        bool_label(whitelist_ready)
-    ));
-    report.push_str(&format!("logs_dir_present: {}\n", bool_label(logs_ready)));
+    );
+    let _ = writeln!(report, "whitelist_present: {}", bool_label(whitelist_ready));
+    let _ = writeln!(report, "logs_dir_present: {}", bool_label(logs_ready));
     report
 }
 
@@ -390,13 +401,15 @@ async fn build_diagnose_report(state: &AppState) -> String {
         "bot.log",
         "Recent bot log lines",
         DIAGNOSE_LOG_TAIL_LINES,
-    );
+    )
+    .await;
     append_log_tail(
         &mut report,
         "timing.log",
         "Recent timing log lines",
         DIAGNOSE_LOG_TAIL_LINES,
-    );
+    )
+    .await;
 
     let report = redact_sensitive_text(&report);
     truncate_with_suffix(

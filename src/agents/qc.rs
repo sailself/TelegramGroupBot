@@ -24,7 +24,7 @@ use crate::llm::resolved_model::ResolvedTextModel;
 use crate::llm::tool_runtime::ToolRuntime;
 use crate::llm::LlmAuditContext;
 use crate::utils::progress::ProgressReporter;
-use crate::utils::text::{neutralize_closing_tag, neutralize_tag, truncate_for_log};
+use crate::utils::text::{neutralize_tag, truncate_for_log};
 
 const MAX_PLANNED_QUERIES: usize = 3;
 const MAX_REFLECT_ROUNDS: usize = 2;
@@ -604,7 +604,8 @@ pub(super) fn fence_user_question(query: &str) -> String {
     let safe = QC_FENCED_BLOCKS
         .iter()
         .fold(query.to_string(), |acc, tag| neutralize_tag(&acc, tag));
-    fence("user_question", safe.trim())
+    // `user_question` was already broken by `neutralize_tag` above.
+    format!("<user_question>\n{}\n</user_question>", safe.trim())
 }
 
 fn build_final_input(query: &str, hits: &[EvidenceHit], web_evidence: &[String]) -> String {
@@ -613,11 +614,11 @@ fn build_final_input(query: &str, hits: &[EvidenceHit], web_evidence: &[String])
         evidence.push_str("\n\nWeb evidence:\n");
         evidence.push_str(&web_evidence.join("\n\n"));
     }
-    let evidence = neutralize_closing_tag(&evidence, "chat_evidence");
 
     format!(
-        "{}\n\n<chat_evidence>\n{evidence}\n</chat_evidence>",
-        fence_user_question(query)
+        "{}\n\n{}",
+        fence_user_question(query),
+        fence("chat_evidence", &evidence)
     )
 }
 

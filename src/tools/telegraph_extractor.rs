@@ -74,16 +74,18 @@ pub async fn extract_telegraph_content(url: &str) -> Result<TelegraphContent> {
     let mut image_counter = 0;
     let mut video_counter = 0;
 
+    use std::fmt::Write as _;
+
     fn process_nodes(
         nodes: &[serde_json::Value],
         content: &mut TelegraphContent,
         image_counter: &mut usize,
         video_counter: &mut usize,
-    ) -> String {
-        let mut current_text = String::new();
+        out: &mut String,
+    ) {
         for node in nodes {
             if let Some(text) = node.as_str() {
-                current_text.push_str(text);
+                out.push_str(text);
                 continue;
             }
 
@@ -95,8 +97,8 @@ pub async fn extract_telegraph_content(url: &str) -> Result<TelegraphContent> {
             let children = obj
                 .get("children")
                 .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
 
             match tag {
                 "img" => {
@@ -111,8 +113,8 @@ pub async fn extract_telegraph_content(url: &str) -> Result<TelegraphContent> {
                         } else {
                             src.to_string()
                         };
-                        content.image_urls.push(url.clone());
-                        current_text.push_str(&format!("[image_{}]", image_counter));
+                        content.image_urls.push(url);
+                        let _ = write!(out, "[image_{image_counter}]");
                     }
                 }
                 "video" | "iframe" => {
@@ -131,116 +133,110 @@ pub async fn extract_telegraph_content(url: &str) -> Result<TelegraphContent> {
                         } else {
                             src.to_string()
                         };
-                        content.video_urls.push(url.clone());
-                        current_text.push_str(&format!("[video_{}]", video_counter));
+                        content.video_urls.push(url);
+                        let _ = write!(out, "[video_{video_counter}]");
                     }
                 }
                 "figure" => {
-                    current_text.push_str(&process_nodes(
-                        &children,
-                        content,
-                        image_counter,
-                        video_counter,
-                    ));
-                    current_text.push('\n');
+                    process_nodes(children, content, image_counter, video_counter, out);
+                    out.push('\n');
                 }
                 "p" | "a" | "li" | "h3" | "h4" | "em" | "strong" | "figcaption" | "blockquote"
                 | "code" | "span" => {
-                    current_text.push_str(&process_nodes(
-                        &children,
-                        content,
-                        image_counter,
-                        video_counter,
-                    ));
+                    process_nodes(children, content, image_counter, video_counter, out);
                     if matches!(tag, "p" | "h3" | "h4" | "li" | "blockquote") {
-                        current_text.push('\n');
+                        out.push('\n');
                     }
                 }
-                "br" => current_text.push('\n'),
-                "hr" => current_text.push_str("\n---\n"),
+                "br" => out.push('\n'),
+                "hr" => out.push_str("\n---\n"),
                 "ul" | "ol" => {
-                    for child in &children {
+                    for child in children {
                         if let Some(child_tag) = child.get("tag").and_then(|v| v.as_str()) {
                             if child_tag == "li" {
                                 let child_nodes = child
                                     .get("children")
                                     .and_then(|v| v.as_array())
-                                    .cloned()
-                                    .unwrap_or_default();
-                                current_text.push_str("- ");
-                                current_text.push_str(&process_nodes(
-                                    &child_nodes,
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                out.push_str("- ");
+                                process_nodes(
+                                    child_nodes,
                                     content,
                                     image_counter,
                                     video_counter,
-                                ));
-                                current_text.push('\n');
+                                    out,
+                                );
+                                out.push('\n');
                                 continue;
                             }
                         }
                         if let Some(child_nodes) = child.as_array() {
-                            current_text.push_str(&process_nodes(
-                                child_nodes,
-                                content,
-                                image_counter,
-                                video_counter,
-                            ));
+                            process_nodes(child_nodes, content, image_counter, video_counter, out);
                         } else {
-                            current_text.push_str(&process_nodes(
+                            process_nodes(
                                 std::slice::from_ref(child),
                                 content,
                                 image_counter,
                                 video_counter,
-                            ));
+                                out,
+                            );
                         }
                     }
-                    current_text.push('\n');
+                    out.push('\n');
                 }
                 "pre" => {
                     let mut code_block = String::new();
-                    for child in &children {
+                    for child in children {
                         if child.get("tag").and_then(|v| v.as_str()) == Some("code") {
                             let child_nodes = child
                                 .get("children")
                                 .and_then(|v| v.as_array())
-                                .cloned()
-                                .unwrap_or_default();
-                            code_block.push_str(&process_nodes(
-                                &child_nodes,
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            process_nodes(
+                                child_nodes,
                                 content,
                                 image_counter,
                                 video_counter,
-                            ));
+                                &mut code_block,
+                            );
                         } else {
-                            code_block.push_str(&process_nodes(
+                            process_nodes(
                                 std::slice::from_ref(child),
                                 content,
                                 image_counter,
                                 video_counter,
-                            ));
+                                &mut code_block,
+                            );
                         }
                     }
-                    current_text.push_str(&format!("\n```\n{}\n```\n", code_block.trim()));
+                    let _ = write!(out, "\n```\n{}\n```\n", code_block.trim());
                 }
                 _ => {
                     if !children.is_empty() {
-                        current_text.push_str(&process_nodes(
-                            &children,
-                            content,
-                            image_counter,
-                            video_counter,
-                        ));
+                        process_nodes(children, content, image_counter, video_counter, out);
                     }
                 }
             }
         }
-        current_text
     }
 
-    content.text_content =
-        process_nodes(&nodes, &mut content, &mut image_counter, &mut video_counter)
-            .trim()
-            .to_string();
+    let mut raw_text = String::new();
+    process_nodes(
+        &nodes,
+        &mut content,
+        &mut image_counter,
+        &mut video_counter,
+        &mut raw_text,
+    );
+    let trimmed_end = raw_text.trim_end().len();
+    raw_text.truncate(trimmed_end);
+    let leading = raw_text.len() - raw_text.trim_start().len();
+    if leading > 0 {
+        raw_text.drain(..leading);
+    }
+    content.text_content = raw_text;
 
     Ok(content)
 }

@@ -224,7 +224,7 @@ fn resolve_quick_text_model_with_exact_readiness(
     ready_exact_model_id: Option<&str>,
 ) -> std::result::Result<String, String> {
     let resolve = |model: &str| {
-        let normalized = normalize_model_identifier_with_models(model, models, &[]);
+        let normalized = normalize_model_identifier_with_models(model, models);
         if exact_readiness_model_id == Some(normalized.as_str())
             && ready_exact_model_id != Some(normalized.as_str())
         {
@@ -471,7 +471,7 @@ pub(super) fn default_model_selection_key(
     } else if trimmed.eq_ignore_ascii_case("openai-codex") {
         OPENAI_CODEX_SELECTED_MODEL_ID.to_string()
     } else {
-        normalize_model_identifier_with_models(trimmed, models, &[])
+        normalize_model_identifier_with_models(trimmed, models)
     }
 }
 

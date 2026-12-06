@@ -1,3 +1,4 @@
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -120,8 +121,16 @@ impl<'a> TwitterExtractor<'a> {
     }
 }
 
+static DEFAULT_TWITTER_CONFIG: LazyLock<std::result::Result<TwitterFetchConfig, String>> =
+    LazyLock::new(|| {
+        TwitterFetchConfig::try_from(&*crate::config::CONFIG).map_err(|err| err.to_string())
+    });
+
 pub async fn extract_twitter_content(url: &str) -> Result<TwitterContent> {
-    let config = TwitterFetchConfig::try_from(&*crate::config::CONFIG)?;
+    let config = DEFAULT_TWITTER_CONFIG
+        .as_ref()
+        .map_err(|err| anyhow::anyhow!("{err}"))?
+        .clone();
     TwitterExtractor::new(get_http_client_no_redirect(), config)
         .fetch(url)
         .await

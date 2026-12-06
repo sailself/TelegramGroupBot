@@ -35,7 +35,6 @@ pub struct ThirdPartyCallOptions<'a> {
     /// resolved, so the call does not depend on the runtime catalog for it.
     explicit_codex: Option<&'a ResolvedExplicitCodexModel>,
     codex_prompt_style: CodexPromptStyle,
-    pinned_codex_metadata: bool,
 }
 
 impl<'a> ThirdPartyCallOptions<'a> {
@@ -48,17 +47,11 @@ impl<'a> ThirdPartyCallOptions<'a> {
             reasoning_override: None,
             explicit_codex: None,
             codex_prompt_style,
-            pinned_codex_metadata: false,
         }
     }
 
     pub(crate) fn with_reasoning_override(mut self, reasoning_override: Option<&'a str>) -> Self {
         self.reasoning_override = reasoning_override;
-        self
-    }
-
-    pub(crate) fn with_pinned_codex_metadata(mut self) -> Self {
-        self.pinned_codex_metadata = true;
         self
     }
 
@@ -247,11 +240,11 @@ fn extract_message_content(message: &Value) -> String {
     extract_reasoning_text(message).unwrap_or_default()
 }
 
-fn image_data_list_from_media(media_files: &[MediaFile]) -> Vec<Vec<u8>> {
+fn media_image_slices(media_files: &[MediaFile]) -> Vec<&[u8]> {
     media_files
         .iter()
         .filter(|file| file.kind == MediaKind::Image)
-        .map(|file| file.bytes().to_vec())
+        .map(MediaFile::bytes)
         .collect()
 }
 
@@ -430,18 +423,15 @@ async fn call_provider_api(
     audit_context: Option<&LlmAuditContext>,
     operation: &str,
 ) -> Result<Value> {
-    debug!(
-        "{} request: {}",
-        details.display_name,
-        summarize_payload(&details.payload)
-    );
+    let request_summary = summarize_payload(&details.payload);
+    debug!("{} request: {}", details.display_name, request_summary);
     let model = details
         .payload
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
     let metadata = json!({
-        "request_summary": summarize_payload(&details.payload),
+        "request_summary": request_summary,
         "timeout_secs": details.request_timeout_secs
     });
     let call = LlmCall::begin(
@@ -452,24 +442,31 @@ async fn call_provider_api(
         Some(&metadata),
     );
     let timeout = Duration::from_secs(details.request_timeout_secs);
+    let serialized_payload = bytes::Bytes::from(serde_json::to_vec(&details.payload)?);
 
     let value = call_with_retry(
         &call,
         &THIRD_PARTY_RETRY_POLICY,
-        |attempt| async move {
-            debug!(
-                "{} request timeout configured: model={}, timeout_secs={}, attempt={}/{}",
-                details.display_name,
-                model,
-                details.request_timeout_secs,
-                attempt.number,
-                attempt.max_attempts
-            );
-            let mut request = get_http_client().post(&details.url).timeout(timeout);
-            for (name, value) in &details.headers {
-                request = request.header(name, value);
+        |attempt| {
+            let body_bytes = serialized_payload.clone();
+            async move {
+                debug!(
+                    "{} request timeout configured: model={}, timeout_secs={}, attempt={}/{}",
+                    details.display_name,
+                    model,
+                    details.request_timeout_secs,
+                    attempt.number,
+                    attempt.max_attempts
+                );
+                let mut request = get_http_client()
+                    .post(&details.url)
+                    .timeout(timeout)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json");
+                for (name, value) in &details.headers {
+                    request = request.header(name, value);
+                }
+                Ok(request.body(body_bytes))
             }
-            Ok(request.json(&details.payload))
         },
         |_| {},
         |response| read_json::<Value>(response, details.display_name),
@@ -635,24 +632,22 @@ pub async fn call_third_party_with_reasoning_config(
         reasoning_override,
         explicit_codex,
         codex_prompt_style,
-        pinned_codex_metadata,
     } = options;
     if matches!(
         model_config.provider,
         ThirdPartyProvider::OpenAI | ThirdPartyProvider::OpenAICodex
     ) {
-        let image_data_list = image_data_list_from_media(media_files);
+        let image_slices = media_image_slices(media_files);
         return call_responses_provider(
             system_prompt,
             user_content,
             model_config,
             response_title,
-            &image_data_list,
+            &image_slices,
             tools,
             audit_context,
             reasoning_override,
             explicit_codex,
-            pinned_codex_metadata,
             codex_prompt_style,
         )
         .await;
@@ -667,12 +662,8 @@ pub async fn call_third_party_with_reasoning_config(
         ];
         let details = build_request_details(model_config, messages, None, None)?;
         let response = call_provider_api(&details, audit_context, &operation).await?;
-        let content = response
-            .get("choices")
-            .and_then(|v| v.get(0))
-            .and_then(|v| v.get("message"))
-            .map(extract_message_content)
-            .unwrap_or_default();
+        let message = extract_response_message(&response);
+        let content = extract_message_content(&message);
         return Ok(parse_third_party_response(model_config, &content));
     };
 

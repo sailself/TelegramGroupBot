@@ -2,13 +2,13 @@
 
 use anyhow::Result;
 use teloxide::prelude::*;
-use teloxide::types::{ChatAction, MessageId, ReplyParameters};
+use teloxide::types::{ChatAction, MessageId};
 use tracing::{error, info, warn};
 
 use crate::agents::step::WallClock;
 use crate::config::CONFIG;
 use crate::db::models::MessageRow;
-use crate::handlers::access::{check_access_control, is_rate_limited};
+use crate::handlers::access::check_command_access_and_rate_limit;
 use crate::handlers::agent_model_picker::{
     announce_quota_stand_in, run_with_agent_model_choice, AgentModelRequest, ChosenAgentModel,
 };
@@ -72,22 +72,10 @@ pub async fn tldr_handler(
     message: Message,
     count: Option<String>,
 ) -> Result<()> {
-    if !check_access_control(&bot, &message, "tldr").await {
-        return Ok(());
-    }
-
-    let user_id = message
-        .from
-        .as_ref()
-        .and_then(|user| i64::try_from(user.id.0).ok())
-        .unwrap_or_default();
-    if is_rate_limited(user_id) {
-        bot.send_message(
-            message.chat.id,
-            "Rate limit exceeded. Please try again later.",
-        )
-        .reply_parameters(ReplyParameters::new(message.id))
-        .await?;
+    if check_command_access_and_rate_limit(&bot, &message, "tldr")
+        .await
+        .is_none()
+    {
         return Ok(());
     }
     let heavy_permit = state.acquire_heavy_command_permit().await;
@@ -292,30 +280,24 @@ async fn run_tldr(bot: Bot, state: AppState, job: TldrJob, model: ChosenAgentMod
         return Ok(());
     }
 
-    let infographic_enabled = CONFIG.agents.enable_tldr_infographic;
+    let mut infographic_url = None;
+    if CONFIG.agents.enable_tldr_infographic {
+        let _ = bot
+            .edit_message_text(
+                chat_id,
+                status_message_id,
+                "Summary generated. Generating infographic...",
+            )
+            .await;
 
-    let _ = bot
-        .edit_message_text(
-            chat_id,
-            status_message_id,
-            if infographic_enabled {
-                "Summary generated. Generating infographic..."
-            } else {
-                "Summary generated. Skipping infographic step..."
-            },
-        )
-        .await;
-
-    let infographic_prompt = format!(
-        "Create a clear infographic (no walls of text) summarizing the key points below. \
+        let infographic_prompt = format!(
+            "Create a clear infographic (no walls of text) summarizing the key points below. \
 Use a 16:9 layout with readable labels and visual hierarchy suitable for Telegram. \
 Use the same language as the summary text for any labels.\
 \n\n{}",
-        summary_text
-    );
+            summary_text
+        );
 
-    let mut infographic_url = None;
-    if infographic_enabled {
         let infographic_config = Some(GeminiImageConfig {
             aspect_ratio: Some("16:9".to_string()),
             image_size: Some("4K".to_string()),
@@ -377,17 +359,15 @@ Use the same language as the summary text for any labels.\
         ResponseContent::new(summary_text).with_model(&summary_model)
     };
 
-    let _ = bot
-        .edit_message_text(
-            chat_id,
-            status_message_id,
-            if infographic_enabled {
-                "Infographic step completed. Finalizing response..."
-            } else {
-                "Finalizing response..."
-            },
-        )
-        .await;
+    if CONFIG.agents.enable_tldr_infographic {
+        let _ = bot
+            .edit_message_text(
+                chat_id,
+                status_message_id,
+                "Infographic step completed. Finalizing response...",
+            )
+            .await;
+    }
 
     send_response(
         &bot,

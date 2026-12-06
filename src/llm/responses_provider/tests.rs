@@ -7,7 +7,10 @@ use crate::llm::runtime_models::CodexSelectedModelRecord;
 use crate::llm::transport::{read_body_limited_or_partial, BodyRead, ProviderError};
 use payload::{build_responses_payload, summarize_responses_payload};
 use serde_json::{json, Value};
-use sse::{interrupted_body_is_complete_sse, parse_sse_responses_body, SseParseError};
+use sse::{
+    extract_response_output_items, interrupted_body_is_complete_sse, parse_sse_responses_body,
+    SseParseError,
+};
 use std::sync::atomic::Ordering;
 use tool_loop::extract_response_tool_calls;
 use transport::{
@@ -203,7 +206,7 @@ fn request_identity_rejects_fresh_account_mismatch_from_validated_metadata() {
         "an empty account id never resolves"
     );
     assert_eq!(
-        CodexRequestIdentity::resolve(
+        CodexRequestIdentity::resolve_pinned(
             &model_config(ThirdPartyProvider::OpenAI, "gpt-5.4"),
             None,
             None
@@ -362,7 +365,7 @@ fn responses_lite_requires_codex_provider_and_matching_slug() {
         "a record for another slug cannot shape this request"
     );
     assert_eq!(
-        CodexRequestIdentity::resolve(&public, None, None).expect("non-Codex resolves"),
+        CodexRequestIdentity::resolve_pinned(&public, None, None).expect("non-Codex resolves"),
         None,
         "non-Codex providers carry no Codex identity"
     );
@@ -417,7 +420,7 @@ fn responses_lite_rebuild_from_iteration_history_does_not_accumulate_prefixes() 
 fn responses_lite_removes_detail_from_initial_input_images() {
     let config = model_config(ThirdPartyProvider::OpenAICodex, "lite-model");
     let record = codex_record("lite-model", &[], None, true);
-    let input = build_responses_user_input("describe", &[vec![1, 2, 3]]);
+    let input = build_responses_user_input("describe", &[&[1, 2, 3]]);
 
     let (payload, use_lite) = build_responses_payload(
         &config,
@@ -469,7 +472,7 @@ fn responses_lite_removes_detail_from_nested_input_images() {
 fn normal_responses_preserve_input_image_detail() {
     let config = model_config(ThirdPartyProvider::OpenAICodex, "normal-model");
     let record = codex_record("normal-model", &[], None, false);
-    let input = build_responses_user_input("describe", &[vec![1, 2, 3]]);
+    let input = build_responses_user_input("describe", &[&[1, 2, 3]]);
 
     let (payload, use_lite) = build_responses_payload(
         &config,

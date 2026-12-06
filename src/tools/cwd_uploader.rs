@@ -25,20 +25,26 @@ pub async fn upload_image_bytes_to_cwd(
 
     let (upload_bytes, upload_mime_type) = match mime_type {
         "image/jpeg" | "image/jpg" => (image_bytes.to_vec(), "image/jpeg".to_string()),
-        _ => match image::load_from_memory(image_bytes) {
-            Ok(image) => {
-                let mut output = Vec::new();
-                if JpegEncoder::new_with_quality(&mut output, 90)
-                    .encode_image(&image)
-                    .is_ok()
-                {
-                    (output, "image/jpeg".to_string())
-                } else {
-                    (image_bytes.to_vec(), mime_type.to_string())
+        _ => {
+            let owned = image_bytes.to_vec();
+            let owned_mime = mime_type.to_string();
+            tokio::task::spawn_blocking(move || match image::load_from_memory(&owned) {
+                Ok(image) => {
+                    let mut output = Vec::new();
+                    if JpegEncoder::new_with_quality(&mut output, 90)
+                        .encode_image(&image)
+                        .is_ok()
+                    {
+                        (output, "image/jpeg".to_string())
+                    } else {
+                        (owned, owned_mime)
+                    }
                 }
-            }
-            Err(_) => (image_bytes.to_vec(), mime_type.to_string()),
-        },
+                Err(_) => (owned, owned_mime),
+            })
+            .await
+            .unwrap_or_else(|_| (image_bytes.to_vec(), mime_type.to_string()))
+        }
     };
 
     let file_ext = upload_mime_type.split('/').nth(1).unwrap_or("png");
@@ -80,7 +86,7 @@ pub async fn upload_image_bytes_to_cwd(
     }
     let parsed = serde_json::from_slice::<CwdUploadResponse>(&body).ok()?;
     if parsed.success {
-        if let Some(url) = parsed.image_url.clone() {
+        if let Some(url) = parsed.image_url {
             info!("Uploaded image to cwd.pw: {}", url);
             return Some(url);
         }

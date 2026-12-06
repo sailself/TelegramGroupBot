@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,8 @@ use crate::handlers::enrichment::Enrichment;
 use crate::handlers::video::selection::Vid2MenuCallbacks;
 use crate::llm::openai_codex::{CodexReasoningEffortOption, CodexRemoteModel};
 use crate::utils::timing::CommandTimer;
+
+static NEXT_PENDING_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QaCommandMode {
@@ -54,7 +56,6 @@ pub struct PendingQRequest {
     pub chat_id: i64,
     pub message_id: i64,
     pub selection_message_id: i64,
-    pub original_user_id: i64,
     pub llm_invocation_id: Option<i64>,
     pub timestamp: i64,
     pub command_timer: Option<CommandTimer>,
@@ -145,9 +146,9 @@ pub struct ActiveCodexLogin {
 }
 
 struct PendingEntry<T> {
-    generation: Arc<()>,
+    generation: u64,
     request: T,
-    /// Handle of the timeout task armed by [`PendingRequests::insert_with_timeout`].
+    /// Handle of the timeout task armed by [`PendingRequests`].
     timeout: Option<AbortHandle>,
 }
 
@@ -194,10 +195,11 @@ impl<T> PendingRequests<T> {
     /// timeout of) any request already stored under the same key.
     #[cfg(test)]
     pub fn insert(&self, key: String, request: T) {
+        let generation = NEXT_PENDING_GENERATION.fetch_add(1, Ordering::Relaxed);
         let previous = self.entries.lock().insert(
             key,
             PendingEntry {
-                generation: Arc::new(()),
+                generation,
                 request,
                 timeout: None,
             },
@@ -205,6 +207,33 @@ impl<T> PendingRequests<T> {
         if let Some(previous) = previous {
             previous.cancel_timeout();
         }
+    }
+
+    fn insert_and_arm<F>(&self, key: String, request: T, spawn_timeout: F)
+    where
+        F: FnOnce(Arc<Mutex<HashMap<String, PendingEntry<T>>>>, String, u64) -> AbortHandle,
+    {
+        let generation = NEXT_PENDING_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let previous = self.entries.lock().insert(
+            key.clone(),
+            PendingEntry {
+                generation,
+                request,
+                timeout: None,
+            },
+        );
+        if let Some(previous) = previous {
+            previous.cancel_timeout();
+        }
+        let handle = spawn_timeout(Arc::clone(&self.entries), key.clone(), generation);
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.get_mut(&key) {
+            if entry.generation == generation {
+                entry.timeout = Some(handle);
+                return;
+            }
+        }
+        handle.abort();
     }
 
     /// Store `request` under `key` and, unless it is taken first, remove it
@@ -220,45 +249,26 @@ impl<T> PendingRequests<T> {
         F: FnOnce(T) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        // Insert and arm under one lock so the timeout task can never observe
-        // the map before its own handle is recorded.
-        let mut entries = self.entries.lock();
-        let previous = entries.insert(
-            key.clone(),
-            PendingEntry {
-                generation: Arc::new(()),
-                request,
-                timeout: None,
-            },
-        );
-        let generation = entries.get(&key).unwrap().generation.clone();
-        let timeout_entries = Arc::clone(&self.entries);
-        let timeout_key = key.clone();
-        let task = tokio::spawn(async move {
-            tokio::time::sleep(timeout).await;
-            // This *is* the timeout task, so remove without cancelling.
-            let expired = {
-                let mut entries = timeout_entries.lock();
-                if entries
-                    .get(&timeout_key)
-                    .is_some_and(|entry| Arc::ptr_eq(&entry.generation, &generation))
-                {
-                    entries.remove(&timeout_key).map(|entry| entry.request)
-                } else {
-                    None
+        self.insert_and_arm(key, request, move |shared, task_key, generation| {
+            tokio::spawn(async move {
+                tokio::time::sleep(timeout).await;
+                let expired = {
+                    let mut entries = shared.lock();
+                    if entries
+                        .get(&task_key)
+                        .is_some_and(|entry| entry.generation == generation)
+                    {
+                        entries.remove(&task_key).map(|entry| entry.request)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(request) = expired {
+                    on_timeout(request).await;
                 }
-            };
-            if let Some(request) = expired {
-                on_timeout(request).await;
-            }
+            })
+            .abort_handle()
         });
-        if let Some(entry) = entries.get_mut(&key) {
-            entry.timeout = Some(task.abort_handle());
-        }
-        drop(entries);
-        if let Some(previous) = previous {
-            previous.cancel_timeout();
-        }
     }
 
     pub fn insert_with_deadline<F, Fut>(
@@ -272,52 +282,40 @@ impl<T> PendingRequests<T> {
         F: FnOnce(T) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let generation = Arc::new(());
-        let mut entries = self.entries.lock();
-        if let Some(previous) = entries.insert(
-            key.clone(),
-            PendingEntry {
-                generation: generation.clone(),
-                request,
-                timeout: None,
-            },
-        ) {
-            previous.cancel_timeout();
-        }
-        let shared = self.entries.clone();
-        let task_key = key.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                let next = {
-                    let entries = shared.lock();
-                    match entries.get(&task_key) {
-                        Some(entry) if Arc::ptr_eq(&entry.generation, &generation) => {
-                            deadline(&entry.request)
-                        }
-                        _ => return,
-                    }
-                };
-                tokio::time::sleep_until(next).await;
-                let expired = {
-                    let mut entries = shared.lock();
-                    match entries.get(&task_key) {
-                        Some(entry) if Arc::ptr_eq(&entry.generation, &generation) => {
-                            if deadline(&entry.request) <= tokio::time::Instant::now() {
-                                entries.remove(&task_key).map(|entry| entry.request)
-                            } else {
-                                None
+        self.insert_and_arm(key, request, move |shared, task_key, generation| {
+            tokio::spawn(async move {
+                loop {
+                    let next = {
+                        let entries = shared.lock();
+                        match entries.get(&task_key) {
+                            Some(entry) if entry.generation == generation => {
+                                deadline(&entry.request)
                             }
+                            _ => return,
                         }
-                        _ => return,
+                    };
+                    tokio::time::sleep_until(next).await;
+                    let expired = {
+                        let mut entries = shared.lock();
+                        match entries.get(&task_key) {
+                            Some(entry) if entry.generation == generation => {
+                                if deadline(&entry.request) <= tokio::time::Instant::now() {
+                                    entries.remove(&task_key).map(|entry| entry.request)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => return,
+                        }
+                    };
+                    if let Some(request) = expired {
+                        on_timeout(request).await;
+                        return;
                     }
-                };
-                if let Some(request) = expired {
-                    on_timeout(request).await;
-                    return;
                 }
-            }
+            })
+            .abort_handle()
         });
-        entries.get_mut(&key).unwrap().timeout = Some(task.abort_handle());
     }
 
     /// Lock the entry under `key` for inspection, mutation, or removal.
@@ -368,9 +366,9 @@ pub struct MediaGroupItem {
 }
 
 #[derive(Debug, Clone)]
-pub struct MediaGroupState {
-    pub items: Vec<MediaGroupItem>,
-    pub last_updated: Instant,
+struct MediaGroupState {
+    items: Vec<MediaGroupItem>,
+    last_updated: Instant,
 }
 
 #[derive(Clone)]
@@ -386,9 +384,17 @@ pub struct AppState {
     pub pending_codex_reasoning_requests: PendingRequests<PendingCodexReasoningRequest>,
     pub active_codex_login: Arc<Mutex<Option<ActiveCodexLogin>>>,
     pub codex_auth_flow_lock: Arc<AsyncMutex<()>>,
-    pub media_groups: Arc<Mutex<HashMap<MediaGroupId, MediaGroupState>>>,
-    pub heavy_command_semaphore: Arc<Semaphore>,
-    pub heavy_command_waiters: Arc<AtomicUsize>,
+    media_groups: Arc<Mutex<HashMap<MediaGroupId, MediaGroupState>>>,
+    heavy_command_semaphore: Arc<Semaphore>,
+    heavy_command_waiters: Arc<AtomicUsize>,
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl AppState {
@@ -415,14 +421,12 @@ impl AppState {
 
     pub async fn acquire_heavy_command_permit(&self) -> OwnedSemaphorePermit {
         self.heavy_command_waiters.fetch_add(1, Ordering::Relaxed);
-        let permit = self
-            .heavy_command_semaphore
+        let _guard = WaiterGuard(&self.heavy_command_waiters);
+        self.heavy_command_semaphore
             .clone()
             .acquire_owned()
             .await
-            .expect("heavy command semaphore should remain open");
-        self.heavy_command_waiters.fetch_sub(1, Ordering::Relaxed);
-        permit
+            .expect("heavy command semaphore should remain open")
     }
 
     /// Reuse a permit the caller already holds, or acquire a fresh one. Lets a
@@ -451,16 +455,34 @@ impl AppState {
     }
 
     pub fn store_media_group_item(&self, media_group_id: &MediaGroupId, item: MediaGroupItem) {
+        let now = Instant::now();
         let mut groups = self.media_groups.lock();
-        prune_media_groups(&mut groups);
-        let entry = groups
-            .entry(media_group_id.clone())
-            .or_insert_with(|| MediaGroupState {
-                items: Vec::new(),
-                last_updated: Instant::now(),
-            });
-        entry.last_updated = Instant::now();
-        entry.items.push(item);
+        if let Some(entry) = groups.get_mut(media_group_id) {
+            entry.last_updated = now;
+            entry.items.push(item);
+            return;
+        }
+        let max_items = CONFIG.telegram.media_group_max_items;
+        if max_items == 0 {
+            return;
+        }
+        while groups.len() >= max_items {
+            let Some(oldest_key) = groups
+                .iter()
+                .min_by_key(|(_, group)| group.last_updated)
+                .map(|(group_id, _)| group_id.clone())
+            else {
+                break;
+            };
+            groups.remove(&oldest_key);
+        }
+        groups.insert(
+            media_group_id.clone(),
+            MediaGroupState {
+                items: vec![item],
+                last_updated: now,
+            },
+        );
     }
 
     pub fn media_group_items(&self, media_group_id: &MediaGroupId) -> Vec<MediaGroupItem> {
@@ -473,7 +495,6 @@ impl AppState {
         include_documents: bool,
     ) -> Vec<MediaGroupItem> {
         let mut groups = self.media_groups.lock();
-        prune_media_groups(&mut groups);
         groups
             .get_mut(media_group_id)
             .map(|group| {
@@ -489,27 +510,7 @@ impl AppState {
     }
 
     pub fn media_group_count(&self) -> usize {
-        let mut groups = self.media_groups.lock();
-        prune_media_groups(&mut groups);
-        groups.len()
-    }
-}
-
-fn prune_media_groups(groups: &mut HashMap<MediaGroupId, MediaGroupState>) {
-    let max_items = CONFIG.telegram.media_group_max_items;
-    if groups.len() <= max_items {
-        return;
-    }
-
-    let mut ordered = groups
-        .iter()
-        .map(|(group_id, group)| (group_id.clone(), group.last_updated))
-        .collect::<Vec<_>>();
-    ordered.sort_by_key(|(_, last_updated)| *last_updated);
-
-    let remove_count = groups.len().saturating_sub(max_items);
-    for (group_id, _) in ordered.into_iter().take(remove_count) {
-        groups.remove(&group_id);
+        self.media_groups.lock().len()
     }
 }
 
@@ -518,20 +519,7 @@ mod tests {
     use super::*;
 
     async fn test_state(name: &str) -> AppState {
-        let mut path = std::path::PathBuf::from("target");
-        path.push("test-dbs");
-        std::fs::create_dir_all(&path).expect("test db directory should exist");
-        path.push(format!(
-            "telegram-chat-bot-state-{}-{}-{}.db",
-            name,
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
-        std::fs::File::create(&path).expect("test db file should be creatable");
-        let url = format!("sqlite://{}", path.to_string_lossy().replace('\\', "/"));
-        let db = Database::init(&url)
-            .await
-            .expect("test database should initialize");
+        let db = crate::db::test_support::init_test_db(name).await;
         AppState::new(db, 1, "test_bot".to_string())
     }
 

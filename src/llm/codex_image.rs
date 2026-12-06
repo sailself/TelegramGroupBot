@@ -1,20 +1,30 @@
+use std::borrow::Cow;
 use std::time::Duration;
 
 use base64::{engine::general_purpose, Engine as _};
 use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::{debug, info};
 
 use crate::config::{ThirdPartyProvider, CONFIG};
 use crate::llm::audit::{LlmAuditContext, LlmUsageRecord};
 use crate::llm::gemini::ImageGenerationError;
-use crate::llm::media::{detect_mime_type, download_media};
+use crate::llm::media::{
+    detect_mime_type, download_media_ordered, spawn_cwd_image_uploads, MEDIA_DOWNLOAD_MAX_BYTES,
+};
 use crate::llm::openai_codex;
-use crate::llm::transport::sse::parse_sse_data_events;
+use crate::llm::transport::sse::{for_each_sse_data_payload, SseDecodeError};
 use crate::llm::transport::{
     call_with_retry, read_body_limited, usage, LlmCall, ProviderError, RetryPolicy,
 };
 use crate::utils::http::get_http_client_no_compression;
+
+#[derive(Deserialize)]
+struct ImageSseEventHeader<'a> {
+    #[serde(rename = "type", borrow)]
+    event_type: Option<Cow<'a, str>>,
+}
 
 pub const CODEX_IMAGE_RESPONSES_MODEL: &str = "gpt-5.5";
 pub const CODEX_IMAGE_TOOL_MODEL: &str = "gpt-image-2";
@@ -87,24 +97,11 @@ pub fn is_supported_codex_image_size(size: &str) -> bool {
     CODEX_IMAGE_SUPPORTED_SIZES.contains(&size)
 }
 
-pub fn canonicalize_codex_responses_base_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.eq_ignore_ascii_case("https://chatgpt.com/backend-api")
-        || trimmed.eq_ignore_ascii_case("https://chatgpt.com/backend-api/v1")
-        || trimmed.eq_ignore_ascii_case("https://chatgpt.com/backend-api/codex")
-        || trimmed.eq_ignore_ascii_case("https://chatgpt.com/backend-api/codex/v1")
-    {
-        "https://chatgpt.com/backend-api/codex".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
+#[cfg(test)]
+use crate::llm::openai_codex::canonicalize_codex_responses_base_url;
 
 fn codex_image_response_url() -> String {
-    format!(
-        "{}/responses",
-        canonicalize_codex_responses_base_url(&CONFIG.codex.base_url)
-    )
+    crate::llm::openai_codex::codex_canonical_response_url()
 }
 
 pub fn build_codex_image_generation_payload(
@@ -200,21 +197,40 @@ fn usage_value(value: &Value) -> Option<&Value> {
 fn extract_codex_image_generation_result(
     body: &str,
 ) -> Result<CodexImageGenerationResult, ImageGenerationError> {
-    let events = parse_sse_data_events(body).map_err(|err| {
-        ImageGenerationError(format!("Failed to parse Codex image SSE stream: {err}"))
-    })?;
     let mut output_item_images = Vec::new();
     let mut completed_output_images = Vec::new();
     let mut response_id = None;
     let mut response_usage = LlmUsageRecord::default();
     let mut image_usage = LlmUsageRecord::default();
+    let mut terminal_error: Option<ImageGenerationError> = None;
 
-    for event in &events {
-        match event.get("type").and_then(|value| value.as_str()) {
+    for_each_sse_data_payload(body, |trimmed| {
+        if terminal_error.is_some() {
+            return Ok(());
+        }
+        let header =
+            serde_json::from_str::<ImageSseEventHeader<'_>>(trimmed).map_err(|source| {
+                SseDecodeError {
+                    bytes: trimmed.len(),
+                    source,
+                }
+            })?;
+        let keep_event = matches!(
+            header.event_type.as_deref(),
+            Some("response.failed" | "error" | "response.output_item.done" | "response.completed")
+        );
+        if !keep_event {
+            return Ok(());
+        }
+        let event = serde_json::from_str::<Value>(trimmed).map_err(|source| SseDecodeError {
+            bytes: trimmed.len(),
+            source,
+        })?;
+        match header.event_type.as_deref() {
             Some("response.failed") | Some("error") => {
-                let message = failure_message(event)
+                let message = failure_message(&event)
                     .unwrap_or_else(|| "OpenAI Codex image generation failed".to_string());
-                return Err(ImageGenerationError(message));
+                terminal_error = Some(ImageGenerationError(message));
             }
             Some("response.output_item.done") => {
                 if let Some(item) = event.get("item") {
@@ -245,10 +261,12 @@ fn extract_codex_image_generation_result(
                     .and_then(|value| value.as_array())
                 {
                     for item in output {
-                        collect_image_generation_results_from_item(
-                            item,
-                            &mut completed_output_images,
-                        );
+                        if output_item_images.is_empty() {
+                            collect_image_generation_results_from_item(
+                                item,
+                                &mut completed_output_images,
+                            );
+                        }
                         if item.get("type").and_then(|value| value.as_str())
                             == Some("image_generation_call")
                         {
@@ -262,6 +280,14 @@ fn extract_codex_image_generation_result(
             }
             _ => {}
         }
+        Ok(())
+    })
+    .map_err(|err| {
+        ImageGenerationError(format!("Failed to parse Codex image SSE stream: {err}"))
+    })?;
+
+    if let Some(err) = terminal_error {
+        return Err(err);
     }
 
     let encoded_images = if output_item_images.is_empty() {
@@ -331,43 +357,51 @@ pub(super) async fn call_codex_image_api(
     )
     .with_label(CODEX_IMAGE_PROVIDER);
     let timeout = Duration::from_secs(CONFIG.codex.request_timeout_secs);
+    let serialized_payload = bytes::Bytes::from(serde_json::to_vec(payload).map_err(|err| {
+        ImageGenerationError(format!("Failed to serialize Codex payload: {err}"))
+    })?);
+    let responses_model = payload
+        .get("model")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
+    let size_label = payload
+        .pointer("/tools/0/size")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
 
     let result = call_with_retry(
         &call,
         &CODEX_IMAGE_RETRY_POLICY,
-        |attempt| async move {
-            if attempt.previous_unauthorized {
-                openai_codex::force_refresh_auth_tokens()
+        |attempt| {
+            let body_bytes = serialized_payload.clone();
+            async move {
+                if attempt.previous_unauthorized {
+                    openai_codex::force_refresh_auth_tokens()
+                        .await
+                        .map_err(|err| ProviderError::rejected(err.to_string()))?;
+                }
+                let auth = openai_codex::get_valid_auth_context()
                     .await
                     .map_err(|err| ProviderError::rejected(err.to_string()))?;
+                let mut request = get_http_client_no_compression()
+                    .post(url)
+                    .timeout(timeout)
+                    .header(ACCEPT, "text/event-stream")
+                    .header(ACCEPT_ENCODING, "identity")
+                    .header(CONTENT_TYPE, "application/json");
+                for (name, value) in openai_codex::codex_headers(&auth, None) {
+                    request = request.header(name, value);
+                }
+                debug!(
+                    "OpenAI Codex image request starting: model={}, responses_model={}, size={}, attempt={}/{}",
+                    model_ref,
+                    responses_model,
+                    size_label,
+                    attempt.number,
+                    attempt.max_attempts
+                );
+                Ok(request.body(body_bytes))
             }
-            let auth = openai_codex::get_valid_auth_context()
-                .await
-                .map_err(|err| ProviderError::rejected(err.to_string()))?;
-            let mut request = get_http_client_no_compression()
-                .post(url)
-                .timeout(timeout)
-                .header(ACCEPT, "text/event-stream")
-                .header(ACCEPT_ENCODING, "identity")
-                .header(CONTENT_TYPE, "application/json");
-            for (name, value) in openai_codex::codex_headers(&auth, None) {
-                request = request.header(name, value);
-            }
-            debug!(
-                "OpenAI Codex image request starting: model={}, responses_model={}, size={}, attempt={}/{}",
-                model_ref,
-                payload
-                    .get("model")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("unknown"),
-                payload
-                    .pointer("/tools/0/size")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("unknown"),
-                attempt.number,
-                attempt.max_attempts
-            );
-            Ok(request.json(payload))
         },
         |_| {},
         |response| async move {
@@ -376,15 +410,25 @@ pub(super) async fn call_codex_image_api(
             let bytes =
                 read_body_limited(response, CODEX_IMAGE_PROVIDER, MAX_CODEX_IMAGE_SSE_BYTES)
                     .await?;
-            let body = String::from_utf8(bytes).map_err(|_| {
+            tokio::task::spawn_blocking(move || {
+                let body = String::from_utf8(bytes).map_err(|_| {
+                    ProviderError::decode(
+                        CODEX_IMAGE_PROVIDER,
+                        "OpenAI Codex image response was not valid UTF-8",
+                        false,
+                    )
+                })?;
+                extract_codex_image_generation_result(&body)
+                    .map_err(|err| ProviderError::decode(CODEX_IMAGE_PROVIDER, err.0, false))
+            })
+            .await
+            .map_err(|_| {
                 ProviderError::decode(
                     CODEX_IMAGE_PROVIDER,
-                    "OpenAI Codex image response was not valid UTF-8",
+                    "OpenAI Codex image decode task failed",
                     false,
                 )
-            })?;
-            extract_codex_image_generation_result(&body)
-                .map_err(|err| ProviderError::decode(CODEX_IMAGE_PROVIDER, err.0, false))
+            })?
         },
         |result: &CodexImageGenerationResult| result.usage.clone(),
     )
@@ -438,13 +482,15 @@ pub async fn generate_image_with_codex(
         )));
     }
 
-    let mut input_images = Vec::new();
-    for url in image_urls {
-        if let Some(bytes) = download_media(url).await {
+    let downloaded = download_media_ordered(image_urls, MEDIA_DOWNLOAD_MAX_BYTES, 4).await;
+    let input_images = downloaded
+        .into_iter()
+        .flatten()
+        .map(|bytes| {
             let mime_type = detect_mime_type(&bytes).unwrap_or_else(|| "image/png".to_string());
-            input_images.push(ImageInput { bytes, mime_type });
-        }
-    }
+            ImageInput { bytes, mime_type }
+        })
+        .collect::<Vec<_>>();
 
     let size = image_config
         .as_ref()
@@ -461,18 +507,11 @@ pub async fn generate_image_with_codex(
     .await?;
 
     if upload_to_cwd && !CONFIG.cwd_pw.api_key.trim().is_empty() {
-        let model = codex_image_display_model();
-        for image in &images {
-            let mime_type = detect_mime_type(image).unwrap_or_else(|| "image/png".to_string());
-            let _ = crate::tools::cwd_uploader::upload_image_bytes_to_cwd(
-                image,
-                &CONFIG.cwd_pw.api_key,
-                &mime_type,
-                Some(model.as_str()),
-                Some(prompt),
-            )
-            .await;
-        }
+        spawn_cwd_image_uploads(
+            images.clone(),
+            codex_image_display_model(),
+            prompt.to_string(),
+        );
     }
 
     Ok(images)

@@ -22,9 +22,7 @@ use crate::handlers::content::{
 };
 use crate::handlers::media::MediaCollectionOptions;
 use crate::llm::media::MediaFile;
-use crate::tools::external_media::{
-    download_telegraph_media, download_twitter_media, ExternalMediaBudget,
-};
+use crate::tools::external_media::{download_enrichment_media, ExternalMediaBudget};
 use crate::tools::telegraph_extractor::TelegraphContent;
 use crate::tools::twitter_extractor::TwitterContent;
 use crate::utils::telegram::{message_entities_for_text, message_text_or_caption};
@@ -328,15 +326,15 @@ async fn enrich_sources(
             continue;
         };
         let (text, image_count, video_count) = match content {
-            FetchedSource::Telegraph(content) => {
+            FetchedSource::Telegraph(mut content) => {
                 let counts = (content.image_urls.len(), content.video_urls.len());
-                let text = content.text_content.clone();
+                let text = std::mem::take(&mut content.text_content);
                 telegraph_contents.push(content);
                 (text, counts.0, counts.1)
             }
-            FetchedSource::Twitter(content) => {
+            FetchedSource::Twitter(mut content) => {
                 let counts = (content.image_urls.len(), content.video_urls.len());
-                let text = content.text_content.clone();
+                let text = std::mem::take(&mut content.text_content);
                 twitter_contents.push(content);
                 (text, counts.0, counts.1)
             }
@@ -351,16 +349,17 @@ async fn enrich_sources(
         });
     }
 
-    let mut remaining = budget
+    let remaining = budget
         .max_media_files
         .saturating_sub(enrichment.media_files.len());
-    if remaining > 0 && !telegraph_contents.is_empty() {
-        let files = download_telegraph_media(&telegraph_contents, remaining, &budget.media).await;
-        remaining = remaining.saturating_sub(files.len());
-        enrichment.media_files.extend(files);
-    }
-    if remaining > 0 && !twitter_contents.is_empty() {
-        let files = download_twitter_media(&twitter_contents, remaining, &budget.media).await;
+    if remaining > 0 && (!telegraph_contents.is_empty() || !twitter_contents.is_empty()) {
+        let files = download_enrichment_media(
+            &telegraph_contents,
+            &twitter_contents,
+            remaining,
+            &budget.media,
+        )
+        .await;
         enrichment.media_files.extend(files);
     }
 

@@ -80,28 +80,28 @@ pub async fn get_file_url(bot: &Bot, file_id: &FileId) -> Result<String> {
 }
 
 fn extension_mime_hint(file_name: &str) -> Option<&'static str> {
-    let lower = file_name.to_ascii_lowercase();
-    if lower.ends_with(".png") {
+    let (_, ext) = file_name.rsplit_once('.')?;
+    if ext.eq_ignore_ascii_case("png") {
         Some("image/png")
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
         Some("image/jpeg")
-    } else if lower.ends_with(".webp") {
+    } else if ext.eq_ignore_ascii_case("webp") {
         Some("image/webp")
-    } else if lower.ends_with(".gif") {
+    } else if ext.eq_ignore_ascii_case("gif") {
         Some("image/gif")
-    } else if lower.ends_with(".mp4") {
+    } else if ext.eq_ignore_ascii_case("mp4") {
         Some("video/mp4")
-    } else if lower.ends_with(".mov") {
+    } else if ext.eq_ignore_ascii_case("mov") {
         Some("video/quicktime")
-    } else if lower.ends_with(".webm") {
+    } else if ext.eq_ignore_ascii_case("webm") {
         Some("video/webm")
-    } else if lower.ends_with(".mp3") {
+    } else if ext.eq_ignore_ascii_case("mp3") {
         Some("audio/mpeg")
-    } else if lower.ends_with(".ogg") {
+    } else if ext.eq_ignore_ascii_case("ogg") {
         Some("audio/ogg")
-    } else if lower.ends_with(".wav") {
+    } else if ext.eq_ignore_ascii_case("wav") {
         Some("audio/wav")
-    } else if lower.ends_with(".pdf") {
+    } else if ext.eq_ignore_ascii_case("pdf") {
         Some("application/pdf")
     } else {
         None
@@ -475,26 +475,41 @@ pub async fn collect_message_media(
             }
         }
 
+        let mut group_file_ids = Vec::new();
         for media_group_id in group_ids {
-            if ordinary.is_full() {
-                break;
-            }
-            let group_items = state.media_group_items(&media_group_id);
-            for item in group_items {
-                if ordinary.is_full() {
-                    break;
+            for item in state.media_group_items(&media_group_id) {
+                if ordinary.seen_file_ids.insert(item.file_id.clone()) {
+                    group_file_ids.push(item.file_id);
                 }
-                ordinary
-                    .add_file(
-                        bot,
-                        &item.file_id,
-                        &mut collection,
+            }
+        }
+        let mut cursor = 0;
+        while !ordinary.is_full() && cursor < group_file_ids.len() {
+            let end = (cursor + ordinary.files_left).min(group_file_ids.len());
+            let mut downloads = stream::iter(group_file_ids[cursor..end].iter().cloned())
+                .map(|file_id| async move {
+                    let url = get_file_url(bot, &file_id).await.ok()?;
+                    download_telegram_media(
+                        &url,
                         None,
                         None,
                         Some(MediaKind::Image),
+                        None,
+                        MEDIA_DOWNLOAD_MAX_BYTES,
                     )
-                    .await;
+                    .await
+                })
+                .buffered(RICH_FILE_URL_CONCURRENCY);
+            while let Some(file) = downloads.next().await {
+                if let Some(file) = file {
+                    if ordinary.is_full() {
+                        break;
+                    }
+                    ordinary.files_left -= 1;
+                    collection.files.push(file);
+                }
             }
+            cursor = end;
         }
     }
 
@@ -510,20 +525,12 @@ pub(crate) fn message_has_image(message: &Message) -> bool {
         let mime_is_image = document
             .mime_type
             .as_ref()
-            .map(|mime| mime.essence_str().starts_with("image/"))
-            .unwrap_or(false);
+            .is_some_and(|mime| mime.essence_str().starts_with("image/"));
         let name_is_image = document
             .file_name
-            .as_ref()
-            .map(|name| {
-                let lower = name.to_ascii_lowercase();
-                lower.ends_with(".png")
-                    || lower.ends_with(".jpg")
-                    || lower.ends_with(".jpeg")
-                    || lower.ends_with(".webp")
-                    || lower.ends_with(".gif")
-            })
-            .unwrap_or(false);
+            .as_deref()
+            .and_then(extension_mime_hint)
+            .is_some_and(|mime| mime.starts_with("image/"));
         if mime_is_image || name_is_image {
             return true;
         }

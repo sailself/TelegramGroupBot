@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use teloxide::types::FileId;
 
@@ -115,7 +116,7 @@ impl RichContent {
                 }
                 "buttons" => {
                     for button in items(&block["buttons"]) {
-                        self.line(&json!({"type": "button", "button": button}));
+                        self.push_button(button);
                     }
                 }
                 _ => {
@@ -189,6 +190,23 @@ impl RichContent {
         }
     }
 
+    fn push_button(&mut self, button: &Value) {
+        let start = self.utf16_len;
+        self.inline(&button["text"]);
+        if let Some(entity) = link_entity(&button["url"]) {
+            self.finish_entity(start, entity);
+        }
+        self.line_break();
+    }
+
+    fn finish_entity(&mut self, start: usize, mut entity: Value) {
+        if self.utf16_len > start {
+            entity["offset"] = json!(start);
+            entity["length"] = json!(self.utf16_len - start);
+            self.entities.push(entity);
+        }
+    }
+
     fn inline(&mut self, value: &Value) {
         match value {
             Value::String(text) => self.push_text(text),
@@ -234,7 +252,7 @@ impl RichContent {
             "text_mention" => {
                 self.inline(&value["text"]);
                 // Only emit entities that the installed decoder can read.
-                serde_json::from_value::<teloxide::types::User>(value["user"].clone())
+                teloxide::types::User::deserialize(&value["user"])
                     .ok()
                     .map(|user| json!({"type": "text_mention", "user": user}))
             }
@@ -251,10 +269,8 @@ impl RichContent {
                 None
             }
         };
-        if let Some(mut entity) = entity.filter(|_| self.utf16_len > start) {
-            entity["offset"] = json!(start);
-            entity["length"] = json!(self.utf16_len - start);
-            self.entities.push(entity);
+        if let Some(entity) = entity {
+            self.finish_entity(start, entity);
         }
     }
 }

@@ -3,9 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -22,9 +20,7 @@ use crate::config::{
 use crate::llm::openai_codex::{
     self, CodexInputModality, CodexReasoningEffortOption, CodexRemoteModel, CodexWebSearchToolType,
 };
-use crate::llm::runtime_models::{
-    build_runtime_models_state, reload_runtime_models, runtime_model_config,
-};
+use crate::llm::runtime_models::build_runtime_models_state;
 
 pub const OPENAI_CODEX_SELECTED_MODEL_ID: &str = "openai-codex:selected";
 pub const CODEX_SELECTED_MODEL_METADATA_VERSION: u32 = 1;
@@ -69,7 +65,6 @@ pub struct ResolvedExplicitCodexModel {
 #[derive(Debug, Clone)]
 pub(super) struct RuntimeModelsState {
     pub(super) models: Vec<ThirdPartyModelConfig>,
-    pub(super) models_by_id: HashMap<String, ThirdPartyModelConfig>,
     pub(super) codex_selected_model: Option<CodexSelectedModelRecord>,
     pub(super) explicit_codex_configs_by_id: HashMap<String, ThirdPartyModelConfig>,
     pub(super) explicit_codex_records_by_id: HashMap<String, CodexSelectedModelRecord>,
@@ -82,7 +77,6 @@ static CODEX_MODEL_REFRESH_STATE: LazyLock<AsyncMutex<CodexModelRefreshState>> =
     LazyLock::new(|| AsyncMutex::new(CodexModelRefreshState::default()));
 static EXPLICIT_CODEX_MODEL_RESOLUTION_LOCK: LazyLock<AsyncMutex<()>> =
     LazyLock::new(|| AsyncMutex::new(()));
-static CODEX_MODEL_TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 const CODEX_MODEL_REFRESH_FAILURE_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Read the current catalog+Codex snapshot without touching the lock directly.
@@ -192,10 +186,7 @@ fn explicit_codex_model_record_from_state(
 }
 
 pub fn current_codex_account_id() -> Option<String> {
-    openai_codex::auth_summary()
-        .account_id
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+    openai_codex::current_account_id()
 }
 
 fn effective_codex_reasoning_level(record: &CodexSelectedModelRecord) -> Option<&str> {
@@ -278,41 +269,6 @@ pub fn selected_codex_model_record() -> Option<CodexSelectedModelRecord> {
     selected_model_matches_account(&record, current_codex_account_id().as_deref()).then_some(record)
 }
 
-fn codex_model_record_for_request_with_state(
-    state: &RuntimeModelsState,
-    model_config: &ThirdPartyModelConfig,
-    current_account_id: Option<&str>,
-) -> Result<Option<CodexSelectedModelRecord>> {
-    if model_config.provider != ThirdPartyProvider::OpenAICodex {
-        return Ok(None);
-    }
-
-    if model_config.id == OPENAI_CODEX_SELECTED_MODEL_ID {
-        return validate_selected_codex_model_for_request(
-            model_config,
-            state.codex_selected_model.as_ref(),
-            current_account_id,
-        );
-    }
-
-    // Non-selected Codex IDs are ordinary foreign/configured contracts unless
-    // the Quick resolver explicitly pins an account-bound catalog record for
-    // the call. Never infer Quick provenance from an ID or borrow cached
-    // metadata that may belong to a different request path.
-    Ok(None)
-}
-
-pub fn codex_model_record_for_request(
-    model_config: &ThirdPartyModelConfig,
-) -> Result<Option<CodexSelectedModelRecord>> {
-    if model_config.provider != ThirdPartyProvider::OpenAICodex {
-        return Ok(None);
-    }
-    let current_account_id = current_codex_account_id();
-    let state = RUNTIME_MODELS.read();
-    codex_model_record_for_request_with_state(&state, model_config, current_account_id.as_deref())
-}
-
 fn build_codex_selected_model_record(
     model: &CodexRemoteModel,
     etag: Option<String>,
@@ -387,9 +343,6 @@ fn insert_explicit_codex_runtime_entry(
     record: CodexSelectedModelRecord,
 ) {
     let id = config.id.clone();
-    if !state.models.iter().any(|model| model.id == id) {
-        state.models_by_id.insert(id.clone(), config.clone());
-    }
     state
         .explicit_codex_configs_by_id
         .insert(id.clone(), config);
@@ -451,8 +404,6 @@ pub async fn ensure_explicit_codex_model(model_id: &str) -> Result<ResolvedExpli
     }
 
     let list = openai_codex::fetch_models().await?;
-    let active_account = current_codex_account_id()
-        .ok_or_else(|| anyhow!("Codex auth token does not include a ChatGPT account id"))?;
     if list.account_id != active_account {
         return Err(anyhow!(
             "The active ChatGPT account changed during model resolution"
@@ -470,53 +421,41 @@ pub async fn ensure_explicit_codex_model(model_id: &str) -> Result<ResolvedExpli
     Ok(ResolvedExplicitCodexModel { config, record })
 }
 
-fn write_selected_codex_model_file(record: &CodexSelectedModelRecord) -> Result<()> {
-    let path = selected_model_path();
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .map(|value| value.to_string_lossy())
-        .unwrap_or_else(|| "codex-model".into());
-    let sequence = CODEX_MODEL_TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_path = parent.join(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        sequence
-    ));
-    let contents = serde_json::to_vec_pretty(record)?;
-
-    let result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp_path)?;
-        file.write_all(&contents)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp_path, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
+fn update_selected_codex_model_in_state(
+    record: &CodexSelectedModelRecord,
+) -> ThirdPartyModelConfig {
+    let config = dynamic_codex_model_config(record);
+    let mut state = RUNTIME_MODELS.write();
+    state.codex_selected_model = Some(record.clone());
+    if let Some(existing) = state
+        .models
+        .iter_mut()
+        .find(|model| model.id == OPENAI_CODEX_SELECTED_MODEL_ID)
+    {
+        *existing = config.clone();
+    } else {
+        state.models.push(config.clone());
     }
-    result
+    config
 }
 
-fn save_selected_codex_model_locked(
+async fn save_selected_codex_model_async(
     record: &CodexSelectedModelRecord,
 ) -> Result<ThirdPartyModelConfig> {
-    let path = selected_model_path();
-    write_selected_codex_model_file(record)?;
+    let path = selected_model_path().to_path_buf();
+    let contents = serde_json::to_vec_pretty(record)?;
+    let write_path = path.clone();
+    tokio::task::spawn_blocking(move || openai_codex::write_private_file(&write_path, &contents))
+        .await
+        .map_err(|err| anyhow!("Codex selected model save task failed: {err}"))??;
     info!(
         "Saved selected Codex model {} ({}) to {}",
         record.display_name,
         record.slug,
         path.display()
     );
-    reload_runtime_models();
-    runtime_model_config(OPENAI_CODEX_SELECTED_MODEL_ID)
-        .ok_or_else(|| anyhow::anyhow!("Selected Codex model did not load after save"))
+    let _guard = CODEX_MODEL_STATE_LOCK.lock();
+    Ok(update_selected_codex_model_in_state(record))
 }
 
 fn validate_current_codex_account(expected_account_id: &str) -> Result<()> {
@@ -537,16 +476,15 @@ pub async fn save_codex_model_selection(
     etag: Option<String>,
     expected_account_id: &str,
 ) -> Result<(CodexSelectedModelRecord, ThirdPartyModelConfig)> {
-    openai_codex::with_locked_auth_account(expected_account_id, || {
+    let _auth_guard = openai_codex::lock_auth_for_account(expected_account_id).await?;
+    let record = {
         let _guard = CODEX_MODEL_STATE_LOCK.lock();
         validate_current_codex_account(expected_account_id)?;
         let previous = selected_codex_model_record();
-        let record =
-            build_codex_selected_model_record(model, etag, expected_account_id, previous.as_ref());
-        let config = save_selected_codex_model_locked(&record)?;
-        Ok((record, config))
-    })
-    .await
+        build_codex_selected_model_record(model, etag, expected_account_id, previous.as_ref())
+    };
+    let config = save_selected_codex_model_async(&record).await?;
+    Ok((record, config))
 }
 
 pub async fn refresh_selected_codex_model_metadata(
@@ -555,7 +493,8 @@ pub async fn refresh_selected_codex_model_metadata(
     expected_account_id: &str,
     expected_model_slug: &str,
 ) -> Result<CodexSelectedModelRecord> {
-    openai_codex::with_locked_auth_account(expected_account_id, || {
+    let _auth_guard = openai_codex::lock_auth_for_account(expected_account_id).await?;
+    let record = {
         let _guard = CODEX_MODEL_STATE_LOCK.lock();
         validate_current_codex_account(expected_account_id)?;
         let current = selected_codex_model_record()
@@ -567,12 +506,10 @@ pub async fn refresh_selected_codex_model_metadata(
                 "The refreshed Codex model does not match the selection"
             ));
         }
-        let record =
-            build_codex_selected_model_record(model, etag, expected_account_id, Some(&current));
-        save_selected_codex_model_locked(&record)?;
-        Ok(record)
-    })
-    .await
+        build_codex_selected_model_record(model, etag, expected_account_id, Some(&current))
+    };
+    save_selected_codex_model_async(&record).await?;
+    Ok(record)
 }
 
 async fn refresh_selected_codex_model_from_catalog(
@@ -660,7 +597,8 @@ pub async fn save_selected_codex_reasoning_level(
     expected_account_id: &str,
     expected_model_slug: &str,
 ) -> Result<CodexSelectedModelRecord> {
-    openai_codex::with_locked_auth_account(expected_account_id, || {
+    let _auth_guard = openai_codex::lock_auth_for_account(expected_account_id).await?;
+    let record = {
         let _guard = CODEX_MODEL_STATE_LOCK.lock();
         validate_current_codex_account(expected_account_id)?;
         let mut record = selected_codex_model_record()
@@ -677,10 +615,10 @@ pub async fn save_selected_codex_reasoning_level(
             }
         }
         record.selected_reasoning_level = level;
-        save_selected_codex_model_locked(&record)?;
-        Ok(record)
-    })
-    .await
+        record
+    };
+    save_selected_codex_model_async(&record).await?;
+    Ok(record)
 }
 
 async fn refresh_selected_codex_model_for_etag_once(
@@ -780,8 +718,7 @@ mod tests {
         let selected_record = selected_model_record_for_test();
         let selected_config = dynamic_codex_model_config(&selected_record);
         let mut state = RuntimeModelsState {
-            models: vec![selected_config.clone()],
-            models_by_id: HashMap::from([(selected_config.id.clone(), selected_config)]),
+            models: vec![selected_config],
             codex_selected_model: Some(selected_record),
             explicit_codex_configs_by_id: HashMap::new(),
             explicit_codex_records_by_id: HashMap::new(),
@@ -796,9 +733,6 @@ mod tests {
 
         insert_explicit_codex_runtime_entry(&mut state, config, record);
 
-        assert!(state
-            .models_by_id
-            .contains_key("openai-codex:gpt-5.6-terra"));
         assert!(state
             .explicit_codex_configs_by_id
             .contains_key("openai-codex:gpt-5.6-terra"));
@@ -842,8 +776,7 @@ mod tests {
         selected_record.slug = "gpt-5.6-terra".to_string();
         let selected_config = dynamic_codex_model_config(&selected_record);
         let state = RuntimeModelsState {
-            models: vec![selected_config.clone()],
-            models_by_id: HashMap::from([(selected_config.id.clone(), selected_config)]),
+            models: vec![selected_config],
             codex_selected_model: Some(selected_record),
             explicit_codex_configs_by_id: HashMap::new(),
             explicit_codex_records_by_id: HashMap::new(),
@@ -870,8 +803,7 @@ mod tests {
             tools: true,
         };
         let state = RuntimeModelsState {
-            models: vec![static_config.clone()],
-            models_by_id: HashMap::from([(static_config.id.clone(), static_config)]),
+            models: vec![static_config],
             codex_selected_model: None,
             explicit_codex_configs_by_id: HashMap::new(),
             explicit_codex_records_by_id: HashMap::new(),
@@ -910,8 +842,7 @@ mod tests {
         )
         .expect("catalog entry should map");
         let mut state = RuntimeModelsState {
-            models: vec![static_config.clone()],
-            models_by_id: HashMap::from([(static_config.id.clone(), static_config)]),
+            models: vec![static_config],
             codex_selected_model: None,
             explicit_codex_configs_by_id: HashMap::new(),
             explicit_codex_records_by_id: HashMap::new(),
@@ -919,13 +850,7 @@ mod tests {
 
         insert_explicit_codex_runtime_entry(&mut state, catalog_config, record);
 
-        assert_eq!(
-            state
-                .models_by_id
-                .get("openai-codex:gpt-5.6-terra")
-                .map(|config| config.name.as_str()),
-            Some("Static Terra")
-        );
+        assert_eq!(state.models[0].name, "Static Terra");
         let cached = cached_explicit_codex_model_from_state(
             &state,
             "openai-codex:gpt-5.6-terra",
@@ -981,30 +906,6 @@ mod tests {
     }
 
     #[test]
-    fn foreign_codex_requests_do_not_require_quick_catalog_metadata() {
-        let (config, _) = build_explicit_codex_runtime_entry(
-            "openai-codex:gpt-5.6-terra",
-            &remote_model("gpt-5.6-terra", true, true, &[CodexInputModality::Text]),
-            Some("etag-1".to_string()),
-            "acct-1",
-        )
-        .expect("explicit Terra entry should map");
-        let state = RuntimeModelsState {
-            models: vec![],
-            models_by_id: HashMap::from([(config.id.clone(), config.clone())]),
-            codex_selected_model: None,
-            explicit_codex_configs_by_id: HashMap::new(),
-            explicit_codex_records_by_id: HashMap::new(),
-        };
-
-        assert_eq!(
-            codex_model_record_for_request_with_state(&state, &config, Some("acct-1"))
-                .expect("ordinary foreign Codex configs keep their legacy request contract"),
-            None
-        );
-    }
-
-    #[test]
     fn explicit_codex_cached_record_lookup_rejects_slug_mismatch() {
         let (mut config, record) = build_explicit_codex_runtime_entry(
             "openai-codex:gpt-5.6-terra",
@@ -1017,52 +918,6 @@ mod tests {
         config.model = "gpt-5.6-luna".to_string();
 
         assert!(explicit_codex_model_record_from_state(&state, &config, Some("acct-1")).is_err());
-    }
-
-    #[test]
-    fn codex_model_record_for_request_with_state_uses_metadata_only_for_the_selected_alias(
-    ) -> Result<()> {
-        let mut selected_record = selected_model_record_for_test();
-        selected_record.slug = "gpt-5.6-luna".to_string();
-        selected_record.use_responses_lite = false;
-        let selected_config = dynamic_codex_model_config(&selected_record);
-        let (terra_config, terra_record) = build_explicit_codex_runtime_entry(
-            "openai-codex:gpt-5.6-terra",
-            &remote_model("gpt-5.6-terra", true, true, &[CodexInputModality::Text]),
-            Some("etag-1".to_string()),
-            "acct-1",
-        )
-        .expect("explicit Terra entry should map");
-        let state = RuntimeModelsState {
-            models: vec![selected_config.clone()],
-            models_by_id: HashMap::from([
-                (selected_config.id.clone(), selected_config.clone()),
-                (terra_config.id.clone(), terra_config.clone()),
-            ]),
-            codex_selected_model: Some(selected_record),
-            explicit_codex_configs_by_id: HashMap::from([(
-                terra_config.id.clone(),
-                terra_config.clone(),
-            )]),
-            explicit_codex_records_by_id: HashMap::from([(terra_config.id.clone(), terra_record)]),
-        };
-
-        assert_eq!(
-            codex_model_record_for_request_with_state(&state, &selected_config, Some("acct-1"))?
-                .unwrap()
-                .slug,
-            "gpt-5.6-luna"
-        );
-        assert_eq!(
-            codex_model_record_for_request_with_state(&state, &terra_config, Some("acct-1"))?,
-            None
-        );
-        assert_eq!(
-            codex_model_record_for_request_with_state(&state, &terra_config, Some("acct-2"))?,
-            None
-        );
-
-        Ok(())
     }
 
     #[test]
@@ -1329,7 +1184,6 @@ mod tests {
     ) -> RuntimeModelsState {
         RuntimeModelsState {
             models: vec![],
-            models_by_id: HashMap::from([(config.id.clone(), config.clone())]),
             codex_selected_model: None,
             explicit_codex_configs_by_id: HashMap::from([(config.id.clone(), config.clone())]),
             explicit_codex_records_by_id: HashMap::from([(config.id.clone(), record.clone())]),

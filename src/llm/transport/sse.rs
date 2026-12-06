@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+#[cfg(test)]
 use serde_json::Value;
 
 #[derive(Debug)]
@@ -24,41 +25,69 @@ impl fmt::Display for SseDecodeError {
 
 impl std::error::Error for SseDecodeError {}
 
-/// Decode every `data:` event in `body` as JSON, in order. `[DONE]` markers,
-/// empty events, comments and non-`data` fields (`event:`, `id:`) are skipped.
-pub fn parse_sse_data_events(body: &str) -> Result<Vec<Value>, SseDecodeError> {
-    let mut events = Vec::new();
-    let mut current_data_lines: Vec<String> = Vec::new();
+/// Iterate every `data:` payload in `body` in order. Single-line `data:` events
+/// borrow `&str` without heap allocation; `[DONE]` markers, empty events,
+/// comments and non-`data` fields (`event:`, `id:`) are skipped.
+pub fn for_each_sse_data_payload(
+    body: &str,
+    mut on_payload: impl FnMut(&str) -> Result<(), SseDecodeError>,
+) -> Result<(), SseDecodeError> {
+    let mut current_data_lines: Vec<&str> = Vec::new();
+    let mut joined = String::new();
 
-    fn flush(lines: &mut Vec<String>, events: &mut Vec<Value>) -> Result<(), SseDecodeError> {
-        if lines.is_empty() {
-            return Ok(());
-        }
-        let payload = lines.join("\n");
+    fn flush(
+        lines: &mut Vec<&str>,
+        joined: &mut String,
+        on_payload: &mut impl FnMut(&str) -> Result<(), SseDecodeError>,
+    ) -> Result<(), SseDecodeError> {
+        let trimmed = match lines.len() {
+            0 => return Ok(()),
+            1 => lines[0].trim(),
+            _ => {
+                joined.clear();
+                for (index, part) in lines.iter().enumerate() {
+                    if index > 0 {
+                        joined.push('\n');
+                    }
+                    joined.push_str(part);
+                }
+                joined.trim()
+            }
+        };
         lines.clear();
-        let trimmed = payload.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
         }
+        on_payload(trimmed)
+    }
+
+    for line in body.lines() {
+        if line.trim().is_empty() {
+            flush(&mut current_data_lines, &mut joined, &mut on_payload)?;
+            continue;
+        }
+        if let Some(data) = line.strip_prefix("data:") {
+            current_data_lines.push(data.trim_start());
+        }
+    }
+    flush(&mut current_data_lines, &mut joined, &mut on_payload)?;
+
+    Ok(())
+}
+
+/// Decode every `data:` event in `body` as JSON, in order. `[DONE]` markers,
+/// empty events, comments and non-`data` fields (`event:`, `id:`) are skipped.
+#[cfg(test)]
+pub fn parse_sse_data_events(body: &str) -> Result<Vec<Value>, SseDecodeError> {
+    let mut events = Vec::new();
+    for_each_sse_data_payload(body, |trimmed| {
         let value = serde_json::from_str::<Value>(trimmed).map_err(|source| SseDecodeError {
             bytes: trimmed.len(),
             source,
         })?;
         events.push(value);
         Ok(())
-    }
-
-    for line in body.lines() {
-        if line.trim().is_empty() {
-            flush(&mut current_data_lines, &mut events)?;
-            continue;
-        }
-        if let Some(data) = line.strip_prefix("data:") {
-            current_data_lines.push(data.trim_start().to_string());
-        }
-    }
-    flush(&mut current_data_lines, &mut events)?;
-
+    })?;
     Ok(events)
 }
 
