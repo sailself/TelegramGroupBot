@@ -112,18 +112,16 @@ fn keyboard_model_label(model: &CodexRemoteModel) -> String {
 }
 
 fn format_model_selection_confirmation(model: &CodexRemoteModel, runtime_alias: &str) -> String {
-    let telegram_inputs = if model.input_modalities.contains(&CodexInputModality::Image) {
-        "text, image"
-    } else {
-        "text"
-    };
-    let catalog_note = if model.input_modalities.contains(&CodexInputModality::Audio) {
-        "\nCatalog also advertises: audio"
-    } else {
-        ""
-    };
+    let mut inputs = vec!["text"];
+    if model.input_modalities.contains(&CodexInputModality::Image) {
+        inputs.push("image");
+    }
+    if model.input_modalities.contains(&CodexInputModality::Audio) {
+        inputs.push("audio");
+    }
+    let telegram_inputs = inputs.join(", ");
     format!(
-        "Active Codex model updated.\n\nName: {}\nSlug: {}\nTelegram inputs: {telegram_inputs}{catalog_note}\nRuntime alias: {runtime_alias}",
+        "Active Codex model updated.\n\nName: {}\nSlug: {}\nTelegram inputs: {telegram_inputs}\nRuntime alias: {runtime_alias}",
         model.display_name, model.slug,
     )
 }
@@ -193,6 +191,16 @@ fn build_reasoning_selection_text(
         "Select the active Codex reasoning level.\n\nModel: {}\nSelected: {}\nModel default: {}",
         display_name, selected, default
     )
+}
+
+fn selectable_reasoning_levels(
+    levels: &[openai_codex::CodexReasoningEffortOption],
+) -> Vec<openai_codex::CodexReasoningEffortOption> {
+    levels
+        .iter()
+        .filter(|option| !openai_codex::is_codex_ui_only_reasoning_effort(&option.effort))
+        .cloned()
+        .collect()
 }
 
 fn build_reasoning_selection_keyboard(
@@ -608,7 +616,8 @@ pub async fn codex_reasoning_handler(bot: Bot, state: AppState, message: Message
         }
     }
 
-    if record.supported_reasoning_levels.is_empty() {
+    let selectable_levels = selectable_reasoning_levels(&record.supported_reasoning_levels);
+    if selectable_levels.is_empty() {
         bot.send_message(
             message.chat.id,
             "The selected Codex model does not advertise any configurable reasoning levels.",
@@ -624,7 +633,7 @@ pub async fn codex_reasoning_handler(bot: Bot, state: AppState, message: Message
         record.default_reasoning_level.as_deref(),
     );
     let keyboard = build_reasoning_selection_keyboard(
-        &record.supported_reasoning_levels,
+        &selectable_levels,
         record.selected_reasoning_level.as_deref(),
         record.default_reasoning_level.as_deref(),
     );
@@ -650,7 +659,7 @@ pub async fn codex_reasoning_handler(bot: Bot, state: AppState, message: Message
             chat_id: message.chat.id.0,
             selection_message_id: selection_message.id.0 as i64,
             timestamp: now_unix_seconds(),
-            supported_levels: record.supported_reasoning_levels.clone(),
+            supported_levels: selectable_levels,
         },
         Duration::from_secs(crate::config::CONFIG.limits.model_selection_timeout),
         move |pending| async move {
@@ -981,6 +990,7 @@ mod tests {
             display_name: "Test model".to_string(),
             description: None,
             default_reasoning_level: None,
+            multi_agent_reasoning_effort: None,
             supported_reasoning_levels: vec![],
             visibility: CodexModelVisibility::List,
             supported_in_api: true,
@@ -999,12 +1009,46 @@ mod tests {
         let alias = "openai-codex:selected";
         let without_audio = format_model_selection_confirmation(&model, alias);
         assert!(without_audio.contains("Telegram inputs: text, image\nRuntime alias:"));
+        assert!(!without_audio.contains("Catalog also advertises: audio"));
 
         model.input_modalities.push(CodexInputModality::Audio);
         let with_audio = format_model_selection_confirmation(&model, alias);
-        assert!(
-            with_audio.contains("Telegram inputs: text, image\nCatalog also advertises: audio\n")
-        );
+        assert!(with_audio.contains("Telegram inputs: text, image, audio\nRuntime alias:"));
+        assert!(!with_audio.contains("Catalog also advertises: audio"));
+
+        let mut text_and_audio = remote_model("gpt-6.3-astra");
+        text_and_audio
+            .input_modalities
+            .push(CodexInputModality::Audio);
+        let without_image = format_model_selection_confirmation(&text_and_audio, alias);
+        assert!(without_image.contains("Telegram inputs: text, audio\nRuntime alias:"));
+        assert!(!without_image.contains("Catalog also advertises: audio"));
+    }
+
+    #[test]
+    fn selectable_reasoning_levels_filters_codex_ui_only_aliases() {
+        let levels = [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ]
+        .into_iter()
+        .map(|effort| openai_codex::CodexReasoningEffortOption {
+            effort: effort.to_string(),
+            description: effort.to_string(),
+        })
+        .collect::<Vec<_>>();
+
+        let filtered = selectable_reasoning_levels(&levels)
+            .into_iter()
+            .map(|option| option.effort)
+            .collect::<Vec<_>>();
+
+        assert_eq!(filtered, vec!["low", "medium", "high", "xhigh", "max"]);
     }
 
     #[test]

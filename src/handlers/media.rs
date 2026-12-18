@@ -97,7 +97,9 @@ fn extension_mime_hint(file_name: &str) -> Option<&'static str> {
         Some("video/webm")
     } else if ext.eq_ignore_ascii_case("mp3") {
         Some("audio/mpeg")
-    } else if ext.eq_ignore_ascii_case("ogg") {
+    } else if ext.eq_ignore_ascii_case("m4a") {
+        Some("audio/mp4")
+    } else if ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga") {
         Some("audio/ogg")
     } else if ext.eq_ignore_ascii_case("wav") {
         Some("audio/wav")
@@ -186,6 +188,40 @@ impl OrdinaryMediaBudget {
     }
 }
 
+fn resolve_telegram_media_mime_and_kind(
+    bytes: &[u8],
+    mime_type_hint: Option<&str>,
+    display_name: Option<&str>,
+    kind_hint: Option<MediaKind>,
+    fallback_mime_type: Option<&str>,
+) -> (String, MediaKind) {
+    let effective_hint = mime_type_hint
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty())
+        .filter(|hint| {
+            !(kind_hint.is_none() && hint.eq_ignore_ascii_case("application/octet-stream"))
+        });
+    let ext_hint = display_name.and_then(extension_mime_hint);
+    let mime_type = if let Some(hint) = effective_hint {
+        hint.to_owned()
+    } else if let Some(detected) = detect_mime_type(bytes) {
+        // `infer` reports ISO BMFF `.m4a` audio containers (`ftypisom`/`ftypmp42`)
+        // as `video/mp4`; keep `audio/mp4` when the file name is `.m4a`.
+        if detected.eq_ignore_ascii_case("video/mp4") && ext_hint == Some("audio/mp4") {
+            "audio/mp4".to_owned()
+        } else {
+            detected
+        }
+    } else {
+        ext_hint
+            .or(fallback_mime_type)
+            .unwrap_or("application/octet-stream")
+            .to_owned()
+    };
+    let kind = kind_hint.unwrap_or_else(|| kind_for_mime(&mime_type));
+    (mime_type, kind)
+}
+
 async fn download_telegram_media(
     url: &str,
     mime_type_hint: Option<&str>,
@@ -195,17 +231,13 @@ async fn download_telegram_media(
     max_bytes: usize,
 ) -> Option<MediaFile> {
     let bytes = download_media_limited(url, max_bytes).await?;
-    let mime_type = mime_type_hint
-        .map(str::to_owned)
-        .or_else(|| detect_mime_type(&bytes))
-        .unwrap_or_else(|| {
-            display_name
-                .and_then(extension_mime_hint)
-                .or(fallback_mime_type)
-                .unwrap_or("application/octet-stream")
-                .to_owned()
-        });
-    let kind = kind_hint.unwrap_or_else(|| kind_for_mime(&mime_type));
+    let (mime_type, kind) = resolve_telegram_media_mime_and_kind(
+        &bytes,
+        mime_type_hint,
+        display_name,
+        kind_hint,
+        fallback_mime_type,
+    );
 
     Some(MediaFile::new(
         bytes,
@@ -967,6 +999,88 @@ mod tests {
                 ("audio/ogg", MediaKind::Audio),
             ],
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn extension_mime_hint_recognizes_m4a_and_oga_audio() {
+        assert_eq!(extension_mime_hint("track.m4a"), Some("audio/mp4"));
+        assert_eq!(extension_mime_hint("voice.OGA"), Some("audio/ogg"));
+
+        let m4a = RichMedia {
+            file_name: Some("track.m4a".into()),
+            kind: None,
+            ..rich_attachment("m4a")
+        };
+        let oga = RichMedia {
+            file_name: Some("voice.oga".into()),
+            kind: None,
+            ..rich_attachment("oga")
+        };
+        assert_eq!(rich_media_kind(&m4a), MediaKind::Audio);
+        assert_eq!(rich_media_kind(&oga), MediaKind::Audio);
+    }
+
+    #[tokio::test]
+    async fn download_telegram_media_classifies_m4a_and_oga_documents_as_audio() {
+        const M4A_ISOM: &[u8] = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2";
+        let server = TestServer::new(vec![
+            ExpectedRequest::new(
+                "GET",
+                "/m4a-none",
+                response_with_content_length(M4A_ISOM.len(), M4A_ISOM.to_vec()),
+            ),
+            ExpectedRequest::new(
+                "GET",
+                "/m4a-octet",
+                response_with_content_length(M4A_ISOM.len(), M4A_ISOM.to_vec()),
+            ),
+            ExpectedRequest::new(
+                "GET",
+                "/oga-octet",
+                response_with_content_length(5, b"other".to_vec()),
+            ),
+        ]);
+
+        let m4a_none = download_telegram_media(
+            server.url("/m4a-none").as_str(),
+            None,
+            Some("track.m4a"),
+            None,
+            None,
+            1024,
+        )
+        .await
+        .expect("m4a without mime hint should download");
+        assert_eq!(m4a_none.mime_type, "audio/mp4");
+        assert_eq!(m4a_none.kind, MediaKind::Audio);
+
+        let m4a_octet = download_telegram_media(
+            server.url("/m4a-octet").as_str(),
+            Some("application/octet-stream"),
+            Some("track.m4a"),
+            None,
+            None,
+            1024,
+        )
+        .await
+        .expect("m4a with octet-stream hint should download");
+        assert_eq!(m4a_octet.mime_type, "audio/mp4");
+        assert_eq!(m4a_octet.kind, MediaKind::Audio);
+
+        let oga_octet = download_telegram_media(
+            server.url("/oga-octet").as_str(),
+            Some("application/octet-stream"),
+            Some("voice.oga"),
+            None,
+            None,
+            1024,
+        )
+        .await
+        .expect("oga with octet-stream hint should download");
+        assert_eq!(oga_octet.mime_type, "audio/ogg");
+        assert_eq!(oga_octet.kind, MediaKind::Audio);
+
         server.join().unwrap();
     }
 }
