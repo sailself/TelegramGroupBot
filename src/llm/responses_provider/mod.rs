@@ -3,6 +3,7 @@ use tracing::debug;
 
 use crate::config::ThirdPartyModelConfig;
 use crate::llm::audit::LlmAuditContext;
+use crate::llm::media::{MediaFile, MediaKind};
 use crate::llm::runtime_models::ResolvedExplicitCodexModel;
 use crate::llm::tool_runtime::ToolRuntime;
 
@@ -30,7 +31,7 @@ pub async fn call_responses_provider(
     user_content: &str,
     model_config: &ThirdPartyModelConfig,
     response_title: &str,
-    image_data_list: &[&[u8]],
+    media_files: &[MediaFile],
     tools: Option<&mut ToolRuntime>,
     audit_context: Option<&LlmAuditContext>,
     reasoning_override: Option<&str>,
@@ -43,16 +44,29 @@ pub async fn call_responses_provider(
         reasoning_override,
     )?;
     let model_label = debug_model_label(model_config);
-    let input_items = build_responses_user_input(user_content, image_data_list);
+    let image_count = media_files
+        .iter()
+        .filter(|file| file.kind == MediaKind::Image)
+        .count();
+    let audio_count = if model_config.audio {
+        media_files
+            .iter()
+            .filter(|file| file.kind == MediaKind::Audio)
+            .count()
+    } else {
+        0
+    };
+    let input_items = build_responses_user_input(user_content, media_files, model_config.audio);
     let operation = format!("{}:{}", model_config.provider.as_str(), response_title);
 
     let Some(runtime) = tools else {
         debug!(
-            "Responses provider selected: provider={}, model={}, response_title={}, tools=false, image_count={}",
+            "Responses provider selected: provider={}, model={}, response_title={}, tools=false, image_count={}, audio_count={}",
             model_config.provider.as_str(),
             model_label,
             response_title,
-            image_data_list.len()
+            image_count,
+            audio_count
         );
         let instructions =
             build_responses_system_prompt(system_prompt, model_config, codex_prompt_style, None);
@@ -96,12 +110,13 @@ pub async fn call_responses_provider(
         Some(&runtime_guidance),
     );
     debug!(
-        "Responses provider selected: provider={}, model={}, response_title={}, tools=true, native_codex_web_search={}, image_count={}",
+        "Responses provider selected: provider={}, model={}, response_title={}, tools=true, native_codex_web_search={}, image_count={}, audio_count={}",
         model_config.provider.as_str(),
         model_label,
         response_title,
         native_codex_web_search_tool.is_some(),
-        image_data_list.len()
+        image_count,
+        audio_count
     );
     responses_completion_with_tool_runtime(
         &instructions,

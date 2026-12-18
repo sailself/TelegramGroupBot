@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::{engine::general_purpose, Engine as _};
 use serde_json::{json, Value};
+use tracing::warn;
 
 use crate::config::{ThirdPartyModelConfig, ThirdPartyProvider, CONFIG};
+use crate::llm::media::{MediaFile, MediaKind};
 use crate::llm::openai_codex;
 use crate::llm::runtime_models::CodexSelectedModelRecord;
 
@@ -14,6 +16,13 @@ use super::codex_identity::CodexRequestIdentity;
 
 const CODEX_FREEFORM_STYLE_GUIDANCE: &str = r#"Keep the answer substantive: retain requested facts, supporting evidence, important qualifications, and next actions. If shortening, remove preambles, repetition, empty encouragement, optional background, and routine sign-offs first.
 Task-specific format and length requirements take precedence."#;
+pub(super) const MAX_RESPONSES_AUDIO_BYTES: usize = 50 * 1024 * 1024;
+pub(super) const AUDIO_PROCESSING_ERROR_PLACEHOLDER: &str =
+    "audio content omitted because it could not be processed";
+pub(super) const AUDIO_TOO_LARGE_PLACEHOLDER: &str =
+    "audio content omitted because it exceeded the supported size limit; use a smaller audio file";
+pub(super) const UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER: &str =
+    "audio content omitted because its format is not supported; use wav, mp3, m4a, webm, or ogg";
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn generate_session_id() -> String {
@@ -32,20 +41,8 @@ pub(super) fn summarize_responses_payload(payload: &Value) -> String {
         .and_then(|value| value.as_array())
         .map(|items| items.len())
         .unwrap_or(0);
-    let input_images = payload
-        .get("input")
-        .and_then(|value| value.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("content").and_then(|value| value.as_array()))
-                .flatten()
-                .filter(|item| {
-                    item.get("type").and_then(|value| value.as_str()) == Some("input_image")
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let input_images = count_input_content_type(payload, "input_image");
+    let input_audios = count_input_content_type(payload, "input_audio");
     let tools = payload.get("tools").and_then(Value::as_array).or_else(|| {
         payload
             .get("input")
@@ -81,10 +78,27 @@ pub(super) fn summarize_responses_payload(payload: &Value) -> String {
         .unwrap_or(false);
 
     format!(
-        "model={model}, session_id={session_id}, input_items={input_items}, input_images={input_images}, tools={}, tool_names=[{}], stream={stream}, reasoning={reasoning}",
+        "model={model}, session_id={session_id}, input_items={input_items}, input_images={input_images}, input_audios={input_audios}, tools={}, tool_names=[{}], stream={stream}, reasoning={reasoning}",
         tool_names.len(),
         tool_names.join(",")
     )
+}
+
+fn count_input_content_type(payload: &Value, content_type: &str) -> usize {
+    payload
+        .get("input")
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("content").and_then(|value| value.as_array()))
+                .flatten()
+                .filter(|item| {
+                    item.get("type").and_then(|value| value.as_str()) == Some(content_type)
+                })
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 pub(super) fn summarize_output_items(output_items: &[Value]) -> String {
@@ -136,25 +150,182 @@ pub(super) fn build_responses_system_prompt(
     sections.join("\n\n")
 }
 
+fn strip_mime_params(mime: &str) -> &str {
+    mime.split(';').next().unwrap_or("").trim()
+}
+
+pub(super) fn canonical_responses_audio_mime(mime: &str) -> Option<&'static str> {
+    let base = strip_mime_params(mime);
+    if base.eq_ignore_ascii_case("audio/wav")
+        || base.eq_ignore_ascii_case("audio/x-wav")
+        || base.eq_ignore_ascii_case("audio/wave")
+        || base.eq_ignore_ascii_case("audio/vnd.wave")
+    {
+        Some("audio/wav")
+    } else if base.eq_ignore_ascii_case("audio/mpeg") || base.eq_ignore_ascii_case("audio/mp3") {
+        Some("audio/mpeg")
+    } else if base.eq_ignore_ascii_case("audio/mp4")
+        || base.eq_ignore_ascii_case("audio/m4a")
+        || base.eq_ignore_ascii_case("audio/x-m4a")
+    {
+        Some("audio/mp4")
+    } else if base.eq_ignore_ascii_case("audio/webm") {
+        Some("audio/webm")
+    } else if base.eq_ignore_ascii_case("audio/ogg")
+        || base.eq_ignore_ascii_case("audio/oga")
+        || base.eq_ignore_ascii_case("application/ogg")
+    {
+        Some("audio/ogg")
+    } else {
+        None
+    }
+}
+
+fn canonical_responses_audio_mime_from_detected(detected: &str) -> Option<&'static str> {
+    canonical_responses_audio_mime(detected).or_else(|| {
+        let base = strip_mime_params(detected);
+        if base.eq_ignore_ascii_case("video/mp4") {
+            Some("audio/mp4")
+        } else if base.eq_ignore_ascii_case("video/webm") {
+            Some("audio/webm")
+        } else if base.eq_ignore_ascii_case("audio/opus") {
+            // `infer` 0.15 matches RFC 7845 Ogg Opus (`OggS` + `OpusHead` at
+            // byte offset 28, len > 35 — used by Telegram voice notes) as
+            // `"audio/opus"` before `"audio/ogg"`. `is_ogg_opus` already checks
+            // the Ogg container, so mapping detected `"audio/opus"` to
+            // `"audio/ogg"` is container-safe while keeping declared `"audio/opus"`
+            // unmapped in `canonical_responses_audio_mime`.
+            Some("audio/ogg")
+        } else {
+            None
+        }
+    })
+}
+
+fn resolve_responses_audio_mime(file: &MediaFile) -> Option<&'static str> {
+    if let Some(detected) = crate::llm::media::detect_mime_type(file.bytes()) {
+        return canonical_responses_audio_mime_from_detected(&detected);
+    }
+    canonical_responses_audio_mime(&file.mime_type)
+}
+
+fn encode_data_url(mime_type: &str, bytes: &[u8]) -> String {
+    let mut url = String::with_capacity(
+        "data:;base64,".len() + mime_type.len() + bytes.len().div_ceil(3) * 4,
+    );
+    url.push_str("data:");
+    url.push_str(mime_type);
+    url.push_str(";base64,");
+    general_purpose::STANDARD.encode_string(bytes, &mut url);
+    url
+}
+
+fn resolve_responses_image_mime(file: &MediaFile) -> String {
+    if let Some(detected) = crate::llm::media::detect_mime_type(file.bytes()) {
+        return detected;
+    }
+    let base = strip_mime_params(&file.mime_type);
+    if base.len() > "image/".len()
+        && base
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+    {
+        base.to_string()
+    } else {
+        "image/png".to_string()
+    }
+}
+
 pub(super) fn build_responses_user_input(
     user_content: &str,
-    image_data_list: &[&[u8]],
+    media_files: &[MediaFile],
+    allow_audio: bool,
+) -> Vec<Value> {
+    build_responses_user_input_with_audio_limit(
+        user_content,
+        media_files,
+        allow_audio,
+        MAX_RESPONSES_AUDIO_BYTES,
+    )
+}
+
+pub(super) fn build_responses_user_input_with_audio_limit(
+    user_content: &str,
+    media_files: &[MediaFile],
+    allow_audio: bool,
+    max_audio_bytes: usize,
 ) -> Vec<Value> {
     let mut content = vec![json!({
         "type": "input_text",
         "text": user_content.to_string(),
     })];
 
-    for image_data in image_data_list {
-        let mime_type = crate::llm::media::detect_mime_type(image_data)
-            .unwrap_or_else(|| "image/png".to_string());
-        let encoded = general_purpose::STANDARD.encode(image_data);
-        let data_url = format!("data:{};base64,{}", mime_type, encoded);
-        content.push(json!({
-            "type": "input_image",
-            "detail": "auto",
-            "image_url": data_url,
-        }));
+    for file in media_files {
+        match file.kind {
+            MediaKind::Image => {
+                let mime_type = resolve_responses_image_mime(file);
+                let data_url = encode_data_url(&mime_type, file.bytes());
+                content.push(json!({
+                    "type": "input_image",
+                    "detail": "auto",
+                    "image_url": data_url,
+                }));
+            }
+            MediaKind::Audio => {
+                if !allow_audio {
+                    warn!(
+                        display_name = ?file.display_name,
+                        mime_type = %file.mime_type,
+                        "Skipping audio input for a Responses model without audio support"
+                    );
+                    continue;
+                }
+                let audio_data = file.bytes();
+                if audio_data.is_empty() {
+                    warn!(
+                        display_name = ?file.display_name,
+                        mime_type = %file.mime_type,
+                        "Skipping empty audio input for Responses provider"
+                    );
+                    content.push(json!({
+                        "type": "input_text",
+                        "text": AUDIO_PROCESSING_ERROR_PLACEHOLDER,
+                    }));
+                    continue;
+                }
+                if audio_data.len() > max_audio_bytes {
+                    warn!(
+                        display_name = ?file.display_name,
+                        bytes = audio_data.len(),
+                        max_bytes = max_audio_bytes,
+                        "Skipping oversized audio input for Responses provider"
+                    );
+                    content.push(json!({
+                        "type": "input_text",
+                        "text": AUDIO_TOO_LARGE_PLACEHOLDER,
+                    }));
+                    continue;
+                }
+                let Some(canonical_mime) = resolve_responses_audio_mime(file) else {
+                    warn!(
+                        display_name = ?file.display_name,
+                        mime_type = %file.mime_type,
+                        "Skipping unsupported audio format for Responses provider"
+                    );
+                    content.push(json!({
+                        "type": "input_text",
+                        "text": UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER,
+                    }));
+                    continue;
+                };
+                let data_url = encode_data_url(canonical_mime, audio_data);
+                content.push(json!({
+                    "type": "input_audio",
+                    "audio_url": data_url,
+                }));
+            }
+            MediaKind::Video | MediaKind::Document => {}
+        }
     }
 
     vec![json!({

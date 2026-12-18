@@ -314,7 +314,8 @@ After updating configuration, restart the bot and inspect startup validation war
 - `ENABLE_OPENAI_CODEX` - Enable ChatGPT-backed Codex support. Default: `true`.
 - `OPENAI_CODEX_BASE_URL` - Default: `https://chatgpt.com/backend-api/codex`.
 - `OPENAI_CODEX_ORIGINATOR` - Request originator header. Default: `codex_cli_rs`.
-- `OPENAI_CODEX_CLIENT_VERSION` - Codex model-catalog compatibility version sent to `/models`. Default: `0.144.0`.
+- `OPENAI_CODEX_CLIENT_VERSION` - Codex model-catalog compatibility version sent to `/models`. Default: `0.177.0`.
+- Codex models whose catalog advertises `audio` input (such as `gpt-6.3-astra`) also accept Telegram audio and voice inputs (`wav`, `mp3`, `m4a`, `webm`, `ogg`).
 - `OPENAI_CODEX_WEB_SEARCH_MODE` - Native Codex web search mode: `live`, `cached`, or `disabled`. Default: `live`.
 - `OPENAI_CODEX_WEB_SEARCH_CONTEXT_SIZE` - Optional native Codex web search context size (for example `low`, `medium`, `high`).
 - `OPENAI_CODEX_WEB_SEARCH_ALLOWED_DOMAINS` - Optional comma-separated domain allowlist for native Codex web search.

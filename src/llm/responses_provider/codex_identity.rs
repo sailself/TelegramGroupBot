@@ -79,6 +79,62 @@ impl CodexRequestIdentity {
     }
 }
 
+/// Normalizes Codex UI-only reasoning aliases (`ultra`, `persistent`) to
+/// the concrete `reasoning.effort` string expected on the Responses wire.
+fn resolve_wire_reasoning_effort(
+    effort: String,
+    record: Option<&CodexSelectedModelRecord>,
+) -> String {
+    if effort.eq_ignore_ascii_case("persistent") {
+        return "disabled".to_string();
+    }
+    if effort.eq_ignore_ascii_case("ultra") {
+        if let Some(record) = record {
+            let from_multi_agent = record
+                .multi_agent_reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| {
+                    !value.is_empty()
+                        && !crate::llm::openai_codex::is_codex_ui_only_reasoning_effort(value)
+                        && (record.supported_reasoning_levels.is_empty()
+                            || record
+                                .supported_reasoning_levels
+                                .iter()
+                                .any(|option| option.effort.eq_ignore_ascii_case(value)))
+                })
+                .map(str::to_ascii_lowercase);
+            if let Some(resolved) = from_multi_agent {
+                return resolved;
+            }
+            if let Some(max_level) = record
+                .supported_reasoning_levels
+                .iter()
+                .find(|option| option.effort.eq_ignore_ascii_case("max"))
+            {
+                return max_level.effort.trim().to_ascii_lowercase();
+            }
+            if let Some(last_native) =
+                record
+                    .supported_reasoning_levels
+                    .iter()
+                    .rev()
+                    .find(|option| {
+                        let candidate = option.effort.trim();
+                        !candidate.is_empty()
+                            && !crate::llm::openai_codex::is_codex_ui_only_reasoning_effort(
+                                candidate,
+                            )
+                    })
+            {
+                return last_native.effort.trim().to_ascii_lowercase();
+            }
+        }
+        return "medium".to_string();
+    }
+    effort.to_ascii_lowercase()
+}
+
 /// The `reasoning.effort` to send for `model`: the caller's override when the
 /// catalog record supports it (or when no record is known, for foreign slugs),
 /// otherwise the operator's selected level, then the catalog default.
@@ -101,7 +157,7 @@ pub(crate) fn effective_reasoning_effort(
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
             })
-            .map(str::to_ascii_lowercase)
+            .map(|value| resolve_wire_reasoning_effort(value.to_string(), Some(record)))
     });
     let Some(requested) = reasoning_override
         .map(str::trim)
@@ -125,5 +181,5 @@ pub(crate) fn effective_reasoning_effort(
         }
     }
 
-    Some(requested.to_ascii_lowercase())
+    Some(resolve_wire_reasoning_effort(requested.to_string(), record))
 }

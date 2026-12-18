@@ -3,9 +3,16 @@
 
 use super::*;
 use crate::config::{ThirdPartyProvider, CONFIG};
+use crate::llm::media::{MediaFile, MediaKind};
 use crate::llm::runtime_models::CodexSelectedModelRecord;
 use crate::llm::transport::{read_body_limited_or_partial, BodyRead, ProviderError};
-use payload::{build_responses_payload, summarize_responses_payload};
+use base64::{engine::general_purpose, Engine as _};
+use payload::{
+    build_responses_payload, build_responses_user_input,
+    build_responses_user_input_with_audio_limit, summarize_responses_payload,
+    AUDIO_PROCESSING_ERROR_PLACEHOLDER, AUDIO_TOO_LARGE_PLACEHOLDER,
+    UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER,
+};
 use serde_json::{json, Value};
 use sse::{
     extract_response_output_items, interrupted_body_is_complete_sse, parse_sse_responses_body,
@@ -78,6 +85,7 @@ fn codex_record(
         priority: 0,
         etag: None,
         default_reasoning_level: None,
+        multi_agent_reasoning_effort: None,
         supported_reasoning_levels: supported
             .iter()
             .map(
@@ -420,7 +428,16 @@ fn responses_lite_rebuild_from_iteration_history_does_not_accumulate_prefixes() 
 fn responses_lite_removes_detail_from_initial_input_images() {
     let config = model_config(ThirdPartyProvider::OpenAICodex, "lite-model");
     let record = codex_record("lite-model", &[], None, true);
-    let input = build_responses_user_input("describe", &[&[1, 2, 3]]);
+    let input = build_responses_user_input(
+        "describe",
+        &[MediaFile::new(
+            vec![1, 2, 3],
+            "image/png".to_string(),
+            MediaKind::Image,
+            None,
+        )],
+        false,
+    );
 
     let (payload, use_lite) = build_responses_payload(
         &config,
@@ -472,7 +489,16 @@ fn responses_lite_removes_detail_from_nested_input_images() {
 fn normal_responses_preserve_input_image_detail() {
     let config = model_config(ThirdPartyProvider::OpenAICodex, "normal-model");
     let record = codex_record("normal-model", &[], None, false);
-    let input = build_responses_user_input("describe", &[&[1, 2, 3]]);
+    let input = build_responses_user_input(
+        "describe",
+        &[MediaFile::new(
+            vec![1, 2, 3],
+            "image/png".to_string(),
+            MediaKind::Image,
+            None,
+        )],
+        false,
+    );
 
     let (payload, use_lite) = build_responses_payload(
         &config,
@@ -646,6 +672,56 @@ fn unsupported_reasoning_override_falls_back_to_catalog_default_when_selection_i
 
     assert_eq!(
         effective_reasoning_effort("gpt-5.5", Some(&record), Some("low")),
+        Some("medium".to_string())
+    );
+}
+
+#[test]
+fn reasoning_translates_persistent_and_ultra_aliases_for_wire() {
+    let mut astra = codex_record(
+        "gpt-6.3-astra",
+        &[
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ],
+        Some("persistent"),
+        true,
+    );
+    astra.multi_agent_reasoning_effort = Some("xhigh".to_string());
+    assert_eq!(
+        effective_reasoning_effort("gpt-6.3-astra", Some(&astra), None),
+        Some("disabled".to_string())
+    );
+    assert_eq!(
+        effective_reasoning_effort("gpt-6.3-astra", Some(&astra), Some("ultra")),
+        Some("xhigh".to_string())
+    );
+
+    astra.multi_agent_reasoning_effort = None;
+    assert_eq!(
+        effective_reasoning_effort("gpt-6.3-astra", Some(&astra), Some("ultra")),
+        Some("max".to_string())
+    );
+
+    let no_max = codex_record(
+        "gpt-6.3-astra",
+        &["low", "high", "ultra"],
+        Some("ultra"),
+        true,
+    );
+    assert_eq!(
+        effective_reasoning_effort("gpt-6.3-astra", Some(&no_max), None),
+        Some("high".to_string())
+    );
+
+    let empty = codex_record("gpt-6.3-astra", &[], Some("ultra"), true);
+    assert_eq!(
+        effective_reasoning_effort("gpt-6.3-astra", Some(&empty), None),
         Some("medium".to_string())
     );
 }
@@ -1355,4 +1431,312 @@ async fn codex_usage_limit_sets_the_quota_hold_and_is_not_retried() {
     assert_eq!(hold.until, limit.until);
     assert_eq!(hold.account_id.as_deref(), Some("acct-quota"));
     server.join().expect("exactly one request was served");
+}
+
+#[test]
+fn responses_user_input_emits_canonical_input_audio_for_all_supported_formats() {
+    let cases = [
+        ("audio/x-wav", b"wav-fallback".as_slice(), "audio/wav"),
+        ("audio/mp3", b"mp3-fallback".as_slice(), "audio/mpeg"),
+        ("audio/x-m4a", b"m4a-fallback".as_slice(), "audio/mp4"),
+        ("audio/webm", b"webm-fallback".as_slice(), "audio/webm"),
+        (
+            "audio/ogg; codecs=opus",
+            b"ogg-fallback".as_slice(),
+            "audio/ogg",
+        ),
+        (
+            "application/octet-stream",
+            b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00".as_slice(),
+            "audio/ogg",
+        ),
+        (
+            "application/octet-stream",
+            b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00".as_slice(),
+            "audio/wav",
+        ),
+        (
+            "audio/m4a",
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2".as_slice(),
+            "audio/mp4",
+        ),
+        (
+            "audio/webm",
+            b"\x1A\x45\xDF\xA3\x93\x42\x82\x84webm\x42\x87\x81\x02".as_slice(),
+            "audio/webm",
+        ),
+    ];
+
+    for (declared_mime, bytes, expected_mime) in cases {
+        let input = build_responses_user_input(
+            "listen",
+            &[MediaFile::new(
+                bytes.to_vec(),
+                declared_mime.to_string(),
+                MediaKind::Audio,
+                None,
+            )],
+            true,
+        );
+        let content = input[0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "case {declared_mime}");
+        assert_eq!(content[1]["type"], "input_audio", "case {declared_mime}");
+        assert_eq!(
+            content[1]["audio_url"],
+            format!(
+                "data:{expected_mime};base64,{}",
+                general_purpose::STANDARD.encode(bytes)
+            ),
+            "case {declared_mime}"
+        );
+    }
+}
+
+#[test]
+fn responses_user_input_rejects_unsupported_empty_and_oversized_audio() {
+    // Even if Telegram's fallback guessed audio/mpeg, real FLAC magic bytes must be rejected.
+    let flac = MediaFile::new(
+        b"fLaC\x00\x00\x00\x22".to_vec(),
+        "audio/mpeg".to_string(),
+        MediaKind::Audio,
+        Some("clip.flac".to_string()),
+    );
+    let empty = MediaFile::new(Vec::new(), "audio/ogg".to_string(), MediaKind::Audio, None);
+    let oversized = MediaFile::new(
+        vec![0xFF; 16],
+        "audio/mpeg".to_string(),
+        MediaKind::Audio,
+        None,
+    );
+
+    let input =
+        build_responses_user_input_with_audio_limit("check", &[flac, empty, oversized], true, 8);
+    let content = input[0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 4);
+    assert_eq!(content[1]["type"], "input_text");
+    assert_eq!(content[1]["text"], UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER);
+    assert_eq!(content[2]["type"], "input_text");
+    assert_eq!(content[2]["text"], AUDIO_PROCESSING_ERROR_PLACEHOLDER);
+    assert_eq!(content[3]["type"], "input_text");
+    assert_eq!(content[3]["text"], AUDIO_TOO_LARGE_PLACEHOLDER);
+}
+
+#[test]
+fn responses_user_input_skips_audio_when_disallowed_and_preserves_order_when_allowed() {
+    let image = MediaFile::new(
+        vec![1, 2, 3],
+        "image/png".to_string(),
+        MediaKind::Image,
+        None,
+    );
+    let audio = MediaFile::new(
+        b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+        "audio/ogg".to_string(),
+        MediaKind::Audio,
+        None,
+    );
+
+    let without_audio =
+        build_responses_user_input("describe", &[image.clone(), audio.clone()], false);
+    let content_without = without_audio[0]["content"].as_array().unwrap();
+    assert_eq!(content_without.len(), 2);
+    assert_eq!(content_without[1]["type"], "input_image");
+
+    let with_audio = build_responses_user_input("describe", &[image, audio], true);
+    let content_with = with_audio[0]["content"].as_array().unwrap();
+    assert_eq!(content_with.len(), 3);
+    assert_eq!(content_with[0]["type"], "input_text");
+    assert_eq!(content_with[1]["type"], "input_image");
+    assert_eq!(content_with[2]["type"], "input_audio");
+}
+
+#[test]
+fn responses_lite_preserves_input_audio_and_summary_counts_it_without_leaking_base64() {
+    let config = model_config(ThirdPartyProvider::OpenAICodex, "gpt-6.3-astra");
+    let record = codex_record("gpt-6.3-astra", &["medium"], Some("medium"), true);
+    let input = build_responses_user_input(
+        "listen and look",
+        &[
+            MediaFile::new(
+                vec![1, 2, 3],
+                "image/png".to_string(),
+                MediaKind::Image,
+                None,
+            ),
+            MediaFile::new(
+                b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+                "audio/ogg".to_string(),
+                MediaKind::Audio,
+                None,
+            ),
+        ],
+        true,
+    );
+
+    let (payload, use_lite) = build_responses_payload(
+        &config,
+        "instructions",
+        input,
+        None,
+        "session-audio",
+        Some(&test_identity(&config, Some(&record), None)),
+        true,
+    );
+
+    assert!(use_lite);
+    let user_content = payload["input"][2]["content"].as_array().unwrap();
+    assert_eq!(user_content[1]["type"], "input_image");
+    assert!(user_content[1].get("detail").is_none());
+    assert_eq!(user_content[2]["type"], "input_audio");
+    assert!(user_content[2]["audio_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:audio/ogg;base64,"));
+
+    let summary = summarize_responses_payload(&payload);
+    assert!(summary.contains("input_images=1, input_audios=1"));
+    assert!(!summary.contains("data:audio/ogg;base64,"));
+}
+
+fn realistic_ogg_opus_voice_note() -> Vec<u8> {
+    // Minimal 36-byte RFC 7845 Ogg Opus page header (`OggS` + 24 bytes + `OpusHead`).
+    let mut bytes = b"OggS".to_vec();
+    bytes.resize(28, 0);
+    bytes.extend_from_slice(b"OpusHead");
+    bytes
+}
+
+#[test]
+fn responses_user_input_maps_ogg_opus_voice_notes_to_audio_ogg() {
+    let voice_bytes = realistic_ogg_opus_voice_note();
+    assert_eq!(
+        crate::llm::media::detect_mime_type(&voice_bytes).as_deref(),
+        Some("audio/opus")
+    );
+
+    let input = build_responses_user_input(
+        "transcribe",
+        &[MediaFile::new(
+            voice_bytes.clone(),
+            "audio/ogg".to_string(),
+            MediaKind::Audio,
+            None,
+        )],
+        true,
+    );
+    let content = input[0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[1]["type"], "input_audio");
+    assert_eq!(
+        content[1]["audio_url"],
+        format!(
+            "data:audio/ogg;base64,{}",
+            general_purpose::STANDARD.encode(&voice_bytes)
+        )
+    );
+}
+
+#[test]
+fn responses_user_input_sanitizes_image_mime_fallback() {
+    let octet_image = MediaFile::new(
+        vec![1, 2, 3],
+        "application/octet-stream".to_string(),
+        MediaKind::Image,
+        None,
+    );
+    let parameterized_image = MediaFile::new(
+        vec![1, 2, 3],
+        "image/webp; charset=binary".to_string(),
+        MediaKind::Image,
+        None,
+    );
+
+    let input = build_responses_user_input("look", &[octet_image, parameterized_image], false);
+    let content = input[0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3);
+    assert_eq!(
+        content[1]["image_url"],
+        format!(
+            "data:image/png;base64,{}",
+            general_purpose::STANDARD.encode([1, 2, 3])
+        )
+    );
+    assert_eq!(
+        content[2]["image_url"],
+        format!(
+            "data:image/webp;base64,{}",
+            general_purpose::STANDARD.encode([1, 2, 3])
+        )
+    );
+}
+
+#[tokio::test]
+async fn responses_transport_sends_input_audio_over_the_wire() {
+    use crate::test_support::{response_with_status, ExpectedRequest, TestServer};
+
+    let voice_bytes = realistic_ogg_opus_voice_note();
+    let expected_data_url = format!(
+        "data:audio/ogg;base64,{}",
+        general_purpose::STANDARD.encode(&voice_bytes)
+    );
+    let sse_body = concat!(
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-audio\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"heard it\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+    );
+
+    let server = TestServer::new(vec![ExpectedRequest::new(
+        "POST",
+        "/responses",
+        response_with_status(200, sse_body.as_bytes().to_vec()),
+    )
+    .with_body_fragment(b"\"type\":\"input_audio\"")
+    .with_body_fragment(expected_data_url.as_bytes())]);
+
+    let mut config = model_config(ThirdPartyProvider::OpenAICodex, "gpt-6.3-astra");
+    config.audio = true;
+    let record = codex_record("gpt-6.3-astra", &["medium"], Some("medium"), true);
+    let identity = test_identity(&config, Some(&record), None);
+    let input_items = build_responses_user_input(
+        "transcribe",
+        &[MediaFile::new(
+            voice_bytes,
+            "audio/ogg".to_string(),
+            MediaKind::Audio,
+            None,
+        )],
+        config.audio,
+    );
+    let mut details = transport::build_request_details(
+        &config,
+        "instructions",
+        input_items,
+        None,
+        "session-audio-wire",
+        Some(&identity),
+    )
+    .expect("request details should build");
+    details.url = server.url("/responses").to_string();
+
+    let mut turn_state = CodexTurnState::default();
+    let api_result = call_provider_api_with_auth_hooks(
+        &details,
+        None,
+        "test:input-audio-wire",
+        &mut turn_state,
+        || {
+            std::future::ready(Ok(vec![(
+                "Authorization".to_string(),
+                "Bearer test-token".to_string(),
+            )]))
+        },
+        || std::future::ready(Ok(())),
+    )
+    .await
+    .expect("mock Codex responses request should succeed");
+
+    assert_eq!(
+        extract_response_text(response_output_items_slice(&api_result.response)),
+        "heard it"
+    );
+    server.join().expect("one request was served");
 }

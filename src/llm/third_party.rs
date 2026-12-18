@@ -240,14 +240,6 @@ fn extract_message_content(message: &Value) -> String {
     extract_reasoning_text(message).unwrap_or_default()
 }
 
-fn media_image_slices(media_files: &[MediaFile]) -> Vec<&[u8]> {
-    media_files
-        .iter()
-        .filter(|file| file.kind == MediaKind::Image)
-        .map(MediaFile::bytes)
-        .collect()
-}
-
 fn build_message_content(user_content: &str, media_files: &[MediaFile]) -> Value {
     let supported_media = media_files
         .iter()
@@ -637,13 +629,12 @@ pub async fn call_third_party_with_reasoning_config(
         model_config.provider,
         ThirdPartyProvider::OpenAI | ThirdPartyProvider::OpenAICodex
     ) {
-        let image_slices = media_image_slices(media_files);
         return call_responses_provider(
             system_prompt,
             user_content,
             model_config,
             response_title,
-            &image_slices,
+            media_files,
             tools,
             audit_context,
             reasoning_override,

@@ -26,7 +26,7 @@ pub const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const OPENAI_CODEX_DEFAULT_ISSUER: &str = "https://auth.openai.com";
 /// Codex model-catalog compatibility version sent to `/models` as
 /// `client_version`; also the default for `OPENAI_CODEX_CLIENT_VERSION`.
-pub const CODEX_CLIENT_VERSION: &str = "0.144.0";
+pub const CODEX_CLIENT_VERSION: &str = "0.177.0";
 const OPENAI_CODEX_DEFAULT_ORIGINATOR: &str = "codex_cli_rs";
 const TOKEN_REFRESH_INTERVAL_DAYS: i64 = 8;
 const ACCESS_TOKEN_REFRESH_WINDOW_MINUTES: i64 = 5;
@@ -241,6 +241,14 @@ pub struct CodexReasoningEffortOption {
     pub description: String,
 }
 
+/// Codex CLI UI-only reasoning aliases that are not literal Responses API
+/// `reasoning.effort` values (`ultra` drives Codex multi-agent delegation;
+/// `persistent` maps to `"disabled"` on the wire).
+pub fn is_codex_ui_only_reasoning_effort(effort: &str) -> bool {
+    let trimmed = effort.trim();
+    trimmed.eq_ignore_ascii_case("ultra") || trimmed.eq_ignore_ascii_case("persistent")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CodexWebSearchToolType {
@@ -257,6 +265,8 @@ pub struct CodexRemoteModel {
     pub description: Option<String>,
     #[serde(default)]
     pub default_reasoning_level: Option<String>,
+    #[serde(default)]
+    pub multi_agent_reasoning_effort: Option<String>,
     #[serde(default)]
     pub supported_reasoning_levels: Vec<CodexReasoningEffortOption>,
     pub visibility: CodexModelVisibility,

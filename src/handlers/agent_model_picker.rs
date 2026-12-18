@@ -842,4 +842,24 @@ mod tests {
         assert_eq!(state.pending_agent_model_requests.count(), 1);
         server.join().unwrap();
     }
+
+    #[test]
+    fn audio_request_offers_picker_only_when_codex_supports_audio() {
+        let request = ModelRequestCapabilities {
+            has_audio: true,
+            ..ModelRequestCapabilities::default()
+        };
+        let without_audio = snapshot();
+        assert!(agent_model_choices(&without_audio, true, "openai-codex", request).is_empty());
+
+        let mut with_audio = snapshot();
+        with_audio.models[0].audio = true;
+        assert_eq!(
+            agent_model_choices(&with_audio, true, "openai-codex", request),
+            vec![
+                OPENAI_CODEX_SELECTED_MODEL_ID.to_string(),
+                MODEL_GEMINI.to_string(),
+            ]
+        );
+    }
 }

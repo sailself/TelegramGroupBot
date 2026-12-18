@@ -44,6 +44,8 @@ pub struct CodexSelectedModelRecord {
     #[serde(default)]
     pub default_reasoning_level: Option<String>,
     #[serde(default)]
+    pub multi_agent_reasoning_effort: Option<String>,
+    #[serde(default)]
     pub supported_reasoning_levels: Vec<CodexReasoningEffortOption>,
     #[serde(default)]
     pub selected_reasoning_level: Option<String>,
@@ -251,6 +253,10 @@ pub(super) fn dynamic_codex_model_config(
         .input_modalities
         .iter()
         .any(|value| value.eq_ignore_ascii_case("image"));
+    let supports_audio = record
+        .input_modalities
+        .iter()
+        .any(|value| value.eq_ignore_ascii_case("audio"));
 
     ThirdPartyModelConfig {
         id: OPENAI_CODEX_SELECTED_MODEL_ID.to_string(),
@@ -259,7 +265,7 @@ pub(super) fn dynamic_codex_model_config(
         model: record.slug.clone(),
         image: supports_images,
         video: false,
-        audio: false,
+        audio: supports_audio,
         tools: true,
     }
 }
@@ -299,6 +305,7 @@ fn build_codex_selected_model_record(
         priority: model.priority,
         etag,
         default_reasoning_level: model.default_reasoning_level.clone(),
+        multi_agent_reasoning_effort: model.multi_agent_reasoning_effort.clone(),
         supported_reasoning_levels: model.supported_reasoning_levels.clone(),
         selected_reasoning_level: previous_selection,
         web_search_tool_type: model.web_search_tool_type,
@@ -331,7 +338,7 @@ fn build_explicit_codex_runtime_entry(
         model: model.slug.clone(),
         image: model.input_modalities.contains(&CodexInputModality::Image),
         video: false,
-        audio: false,
+        audio: model.input_modalities.contains(&CodexInputModality::Audio),
         tools: true,
     };
     Ok((config, record))
@@ -932,6 +939,7 @@ mod tests {
             priority: 1,
             etag: None,
             default_reasoning_level: Some("medium".to_string()),
+            multi_agent_reasoning_effort: None,
             supported_reasoning_levels: vec![CodexReasoningEffortOption {
                 effort: "medium".to_string(),
                 description: "medium".to_string(),
@@ -966,6 +974,7 @@ mod tests {
             priority: 1,
             etag: None,
             default_reasoning_level: Some("medium".to_string()),
+            multi_agent_reasoning_effort: None,
             supported_reasoning_levels: vec![],
             selected_reasoning_level: Some("high".to_string()),
             web_search_tool_type: CodexWebSearchToolType::Text,
@@ -989,6 +998,7 @@ mod tests {
             priority: 1,
             etag: None,
             default_reasoning_level: None,
+            multi_agent_reasoning_effort: None,
             supported_reasoning_levels: vec![],
             selected_reasoning_level: None,
             web_search_tool_type: CodexWebSearchToolType::Text,
@@ -1025,6 +1035,7 @@ mod tests {
             display_name: "GPT-5.6-Luna".to_string(),
             description: None,
             default_reasoning_level: Some("medium".to_string()),
+            multi_agent_reasoning_effort: None,
             supported_reasoning_levels: vec![],
             visibility: crate::llm::openai_codex::CodexModelVisibility::List,
             supported_in_api: true,
@@ -1045,9 +1056,9 @@ mod tests {
     }
 
     #[test]
-    fn codex_catalog_modalities_persist_without_enabling_unsupported_media() {
+    fn codex_catalog_modalities_persist_and_enable_supported_media() {
         let model = remote_model(
-            "gpt-6-astra",
+            "gpt-6.3-astra",
             true,
             false,
             &[
@@ -1056,9 +1067,13 @@ mod tests {
                 CodexInputModality::Other("future_modality".to_string()),
             ],
         );
-        let (explicit_config, record) =
-            build_explicit_codex_runtime_entry("openai-codex:gpt-6-astra", &model, None, "acct-1")
-                .expect("catalog entry should map");
+        let (explicit_config, record) = build_explicit_codex_runtime_entry(
+            "openai-codex:gpt-6.3-astra",
+            &model,
+            None,
+            "acct-1",
+        )
+        .expect("catalog entry should map");
 
         assert_eq!(
             record.input_modalities,
@@ -1066,7 +1081,7 @@ mod tests {
         );
         for config in [explicit_config, dynamic_codex_model_config(&record)] {
             assert!(!config.image);
-            assert!(!config.audio);
+            assert!(config.audio);
             assert!(!config.video);
         }
     }
@@ -1144,6 +1159,7 @@ mod tests {
             priority: 1,
             etag: None,
             default_reasoning_level: None,
+            multi_agent_reasoning_effort: None,
             supported_reasoning_levels: vec![],
             selected_reasoning_level: None,
             web_search_tool_type: CodexWebSearchToolType::Text,
@@ -1164,6 +1180,7 @@ mod tests {
             display_name: "GPT 5.6 Terra".to_string(),
             description: Some("Catalog model".to_string()),
             default_reasoning_level: Some("medium".to_string()),
+            multi_agent_reasoning_effort: None,
             supported_reasoning_levels: vec![CodexReasoningEffortOption {
                 effort: "medium".to_string(),
                 description: "Balanced".to_string(),

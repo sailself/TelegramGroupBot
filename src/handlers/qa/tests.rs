@@ -1072,6 +1072,7 @@ fn codex_selected_model_label_prefers_selected_reasoning_level() {
         priority: 1,
         etag: None,
         default_reasoning_level: Some("medium".to_string()),
+        multi_agent_reasoning_effort: None,
         supported_reasoning_levels: vec![],
         selected_reasoning_level: Some("high".to_string()),
         web_search_tool_type: crate::llm::openai_codex::CodexWebSearchToolType::Text,
@@ -1095,6 +1096,7 @@ fn codex_selected_model_label_falls_back_to_default_reasoning_level() {
         priority: 1,
         etag: None,
         default_reasoning_level: Some("medium".to_string()),
+        multi_agent_reasoning_effort: None,
         supported_reasoning_levels: vec![],
         selected_reasoning_level: None,
         web_search_tool_type: crate::llm::openai_codex::CodexWebSearchToolType::Text,
@@ -1125,6 +1127,7 @@ fn codex_quick_result_label_uses_explicit_model_requested_reasoning() {
         priority: 1,
         etag: Some("etag-1".to_string()),
         default_reasoning_level: Some("medium".to_string()),
+        multi_agent_reasoning_effort: None,
         supported_reasoning_levels: vec![crate::llm::openai_codex::CodexReasoningEffortOption {
             effort: "low".to_string(),
             description: "Low effort".to_string(),
@@ -1173,6 +1176,7 @@ fn quick_reasoning_catalog_fallback_is_reported_for_unsupported_and_empty_overri
         priority: 1,
         etag: Some("etag-1".to_string()),
         default_reasoning_level: Some("medium".to_string()),
+        multi_agent_reasoning_effort: None,
         supported_reasoning_levels: vec![crate::llm::openai_codex::CodexReasoningEffortOption {
             effort: "medium".to_string(),
             description: "Medium effort".to_string(),
@@ -1209,6 +1213,7 @@ fn quick_result_label_uses_the_explicit_record_after_runtime_cache_loss() {
         priority: 1,
         etag: Some("etag-1".to_string()),
         default_reasoning_level: Some("medium".to_string()),
+        multi_agent_reasoning_effort: None,
         supported_reasoning_levels: vec![crate::llm::openai_codex::CodexReasoningEffortOption {
             effort: "medium".to_string(),
             description: "Medium effort".to_string(),
@@ -1381,6 +1386,7 @@ fn explicit_codex_quick_readiness_does_not_require_a_global_selection() {
             priority: 1,
             etag: Some("etag-1".to_string()),
             default_reasoning_level: Some("medium".to_string()),
+            multi_agent_reasoning_effort: None,
             supported_reasoning_levels: vec![
                 crate::llm::openai_codex::CodexReasoningEffortOption {
                     effort: "medium".to_string(),
@@ -1456,6 +1462,7 @@ fn explicit_quick_codex_model(
             priority: 1,
             etag: Some("etag-1".to_string()),
             default_reasoning_level: Some("medium".to_string()),
+            multi_agent_reasoning_effort: None,
             supported_reasoning_levels: Vec::new(),
             selected_reasoning_level: None,
             web_search_tool_type: crate::llm::openai_codex::CodexWebSearchToolType::Text,
@@ -2289,6 +2296,7 @@ fn selected_record(slug: &str) -> crate::llm::runtime_models::CodexSelectedModel
         priority: 1,
         etag: None,
         default_reasoning_level: Some("medium".to_string()),
+        multi_agent_reasoning_effort: None,
         supported_reasoning_levels: vec![crate::llm::openai_codex::CodexReasoningEffortOption {
             effort: "medium".to_string(),
             description: "Medium effort".to_string(),
@@ -2377,4 +2385,60 @@ fn qa_model_resolve_keeps_the_explicit_codex_model_and_rejects_a_changed_one() {
         QaModel::resolve(MODEL_GEMINI, &snapshot, None),
         Ok(QaModel::Gemini)
     ));
+}
+
+#[test]
+fn audio_capable_codex_model_supports_qa_selection_quick_mode_and_quota_stand_in() {
+    let mut astra_selected = model(ThirdPartyProvider::OpenAICodex, "GPT-6.3-Astra", "selected");
+    astra_selected.model = "gpt-6.3-astra".to_string();
+    astra_selected.audio = true;
+    let snapshot = snapshot_of(vec![astra_selected], &[ThirdPartyProvider::OpenAICodex]);
+    let audio_request = media_request(false, false, true);
+
+    assert_eq!(
+        selectable_model_ids_for_request_with_models(&snapshot, true, audio_request),
+        vec![
+            MODEL_GEMINI.to_string(),
+            "openai-codex:selected".to_string(),
+        ]
+    );
+
+    let mut quick_astra = model(
+        ThirdPartyProvider::OpenAICodex,
+        "GPT-6.3-Astra",
+        "gpt-6.3-astra",
+    );
+    quick_astra.audio = true;
+    let mut record = selected_record("gpt-6.3-astra");
+    record.input_modalities = vec!["text".to_string(), "image".to_string(), "audio".to_string()];
+    let prepared = resolve_prepared_quick_text_model_with_models(
+        "openai-codex:gpt-6.3-astra",
+        "openai-codex",
+        &snapshot.models,
+        &snapshot.ready_providers,
+        true,
+        audio_request,
+        Some(ResolvedExplicitCodexModel {
+            config: quick_astra,
+            record,
+        }),
+        ExplicitCodexReadiness {
+            enabled: true,
+            auth_ready: true,
+            current_account_id: Some("acct-1"),
+            quota_hold: false,
+        },
+    )
+    .expect("audio-capable explicit Codex quick model resolves for audio requests");
+    assert_eq!(prepared.model_id, "openai-codex:gpt-6.3-astra");
+
+    let stand_in = crate::llm::text_model::resolve_default_text_model_during_quota_hold(
+        "openai-codex",
+        &snapshot.models,
+        &[],
+        true,
+        audio_request,
+    )
+    .expect("Gemini stands in for audio requests during a Codex quota hold");
+    assert_eq!(stand_in, MODEL_GEMINI);
 }
