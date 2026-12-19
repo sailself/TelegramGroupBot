@@ -397,35 +397,43 @@ async fn collect_from_message(
             .await;
     }
 
-    if let Some(audio) = message.audio() {
-        let mime_hint = audio
-            .mime_type
-            .as_ref()
-            .map(|mime| mime.essence_str())
-            .or(Some("audio/mpeg"));
-        ordinary
-            .add_file(
-                bot,
+    let audio_input = message
+        .audio()
+        .map(|audio| {
+            let mime = audio
+                .mime_type
+                .as_ref()
+                .map(|mime| mime.essence_str())
+                .or_else(|| audio.file_name.as_deref().and_then(extension_mime_hint))
+                .unwrap_or("audio/mpeg");
+            (
                 &audio.file.id,
-                collection,
-                mime_hint,
+                mime,
                 audio.file_name.as_deref(),
-                Some(MediaKind::Audio),
+                audio.duration,
             )
-            .await;
-    }
-
-    if let Some(voice) = message.voice() {
+        })
+        .or_else(|| {
+            message
+                .voice()
+                .map(|voice| (&voice.file.id, "audio/ogg", None, voice.duration))
+        });
+    if let Some((id, mime, name, duration)) = audio_input {
+        // A failed or duplicate download must not update an earlier attachment.
+        let index = collection.files.len();
         ordinary
             .add_file(
                 bot,
-                &voice.file.id,
+                id,
                 collection,
-                Some("audio/ogg"),
-                None,
+                Some(mime),
+                name,
                 Some(MediaKind::Audio),
             )
             .await;
+        if let Some(file) = collection.files.get_mut(index) {
+            file.audio_duration = Some(duration.duration());
+        }
     }
 
     if let Some(sticker) = message.sticker() {
@@ -648,6 +656,32 @@ mod tests {
             &format!("/file/botmedia-fixture/{file_id}"),
             response_with_content_length(bytes.len(), bytes.to_vec()),
         )
+    }
+
+    #[tokio::test]
+    async fn audio_download_keeps_m4a_extension_and_telegram_duration() {
+        let server = TestServer::new(vec![
+            file_lookup("recording"),
+            download("recording", b"clip"),
+        ]);
+        let bot = Bot::new("media-fixture").set_api_url(server.base_url());
+        let message: Message = serde_json::from_value(json!({
+            "message_id":1,"date":1,"chat":{"id":1,"type":"private"},
+            "audio":{"file_id":"recording","file_unique_id":"unique","duration":1560,"file_name":"call.M4A","mime_type":null}
+        })).unwrap();
+        let mut collection = MediaCollection::default();
+        let mut budget = OrdinaryMediaBudget {
+            files_left: 2,
+            seen_file_ids: HashSet::new(),
+        };
+        collect_from_message(&bot, &message, &mut collection, &mut budget).await;
+        server.join().unwrap();
+        let file = &collection.files[0];
+        assert_eq!(file.mime_type, "audio/mp4");
+        assert_eq!(
+            file.audio_duration,
+            Some(std::time::Duration::from_secs(1560))
+        );
     }
 
     #[test]

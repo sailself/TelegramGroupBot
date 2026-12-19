@@ -13,8 +13,8 @@ use tracing::{debug, warn};
 use crate::config::{is_gemini_argon_model, CONFIG};
 use crate::llm::audit::{LlmAuditContext, LlmUsageRecord};
 use crate::llm::media::{
-    detect_mime_type, download_media_ordered, spawn_cwd_image_uploads, MediaFile, MediaKind,
-    MEDIA_DOWNLOAD_MAX_BYTES,
+    detect_mime_type, download_media_ordered, spawn_cwd_image_uploads, AudioInputError, MediaFile,
+    MediaKind, MEDIA_DOWNLOAD_MAX_BYTES,
 };
 use crate::llm::tool_loop::{
     run_tool_loop, BoxFuture, ModelTurn, ToolCall, ToolProtocol, TurnDeadline,
@@ -396,9 +396,15 @@ fn kind_label(kind: MediaKind) -> &'static str {
 }
 
 fn normalize_gemini_mime_type(mime_type: &str) -> String {
-    let lowered = mime_type.trim().to_ascii_lowercase();
+    let lowered = mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
     match lowered.as_str() {
         "image/jpg" => "image/jpeg".to_string(),
+        "audio/mp4" | "audio/x-m4a" => "audio/m4a".to_string(),
         "audio/mpeg" => "audio/mp3".to_string(),
         "audio/x-wav" => "audio/wav".to_string(),
         "video/quicktime" => "video/mov".to_string(),
@@ -428,7 +434,13 @@ fn gemini_supports_mime(kind: MediaKind, mime_type: &str) -> bool {
         ),
         MediaKind::Audio => matches!(
             mime_type,
-            "audio/wav" | "audio/mp3" | "audio/aiff" | "audio/aac" | "audio/ogg" | "audio/flac"
+            "audio/wav"
+                | "audio/mp3"
+                | "audio/aiff"
+                | "audio/aac"
+                | "audio/ogg"
+                | "audio/flac"
+                | "audio/m4a"
         ),
         MediaKind::Document => mime_type == "application/pdf",
     }
@@ -629,10 +641,16 @@ async fn upload_media_files(files: &[MediaFile]) -> Result<Vec<UploadedFileRef>>
                 .clone()
                 .unwrap_or_else(|| format!("{}-{}", kind_label(file.kind), index + 1));
             if file.bytes().is_empty() {
+                if file.kind == MediaKind::Audio {
+                    return Err(AudioInputError::GeminiAudio.into());
+                }
                 warn!("Skipping empty media file {}", display_name);
                 return Ok::<_, anyhow::Error>((index, None));
             }
             let Some(mime_type) = gemini_mime_for_file(&file) else {
+                if file.kind == MediaKind::Audio {
+                    return Err(AudioInputError::GeminiAudio.into());
+                }
                 warn!(
                     "Skipping unsupported Gemini media {} (kind={}, mime={})",
                     display_name,
@@ -663,6 +681,9 @@ async fn upload_media_files(files: &[MediaFile]) -> Result<Vec<UploadedFileRef>>
                     info.name.trim_start_matches("files/")
                 )
             } else {
+                if file.kind == MediaKind::Audio {
+                    return Err(AudioInputError::GeminiAudio.into());
+                }
                 warn!(
                     "Gemini file upload response missing uri/name for {}",
                     display_name
@@ -1695,6 +1716,60 @@ mod tests {
     use super::*;
 
     use crate::test_support::{response_with_headers, ExpectedRequest, TestServer};
+
+    #[test]
+    fn gemini_uses_m4a_for_audio_aliases_and_preserves_mp4_video() {
+        for mime in ["audio/m4a", "audio/mp4", "Audio/X-M4A; codecs=mp4a.40.2"] {
+            let file = MediaFile::new(b"clip".to_vec(), mime.into(), MediaKind::Audio, None);
+            assert_eq!(gemini_mime_for_file(&file).as_deref(), Some("audio/m4a"));
+        }
+        let video = MediaFile::new(b"clip".to_vec(), "video/mp4".into(), MediaKind::Video, None);
+        assert_eq!(gemini_mime_for_file(&video).as_deref(), Some("video/mp4"));
+    }
+
+    #[tokio::test]
+    async fn m4a_upload_sends_gemini_mime_and_original_bytes() {
+        let file = MediaFile::new(
+            b"unchanged recording".to_vec(),
+            "audio/mp4".into(),
+            MediaKind::Audio,
+            None,
+        );
+        let finalize = TestServer::new(vec![ExpectedRequest::new("POST", "/upload",
+            response_with_headers(200, &[], br#"{"file":{"name":"files/clip","uri":"https://example.org/clip","state":"ACTIVE"}}"#.to_vec()))
+            .with_body_fragment(file.bytes())]);
+        let start = TestServer::new(vec![ExpectedRequest::new(
+            "POST",
+            "/upload/v1beta/files",
+            response_with_headers(
+                200,
+                &[("x-goog-upload-url", finalize.url("/upload").as_str())],
+                vec![],
+            ),
+        )
+        .with_header("x-goog-upload-header-content-type", "audio/m4a")]);
+        let uploaded = upload_file_bytes_at(
+            start.base_url().as_str().trim_end_matches('/'),
+            "fixture",
+            "clip.m4a",
+            &gemini_mime_for_file(&file).unwrap(),
+            file.bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(uploaded.name, "files/clip");
+        start.join().unwrap();
+        finalize.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unusable_audio_cannot_turn_into_a_text_only_request() {
+        for bytes in [vec![], b"unknown".to_vec()] {
+            let file = MediaFile::new(bytes, "audio/unknown".into(), MediaKind::Audio, None);
+            let result = upload_media_files(&[file]).await;
+            assert!(matches!(result, Err(error) if error.is::<AudioInputError>()));
+        }
+    }
 
     fn http_error(status: u16) -> anyhow::Error {
         ProviderError::http(

@@ -132,6 +132,8 @@ pub async fn run_with_status_message<T>(
         let mut partial_delivery = false;
         let text = if error.is::<crate::utils::timing::OperationDeadlineExceeded>() {
             "This request reached its time limit. Please try a smaller request.".to_string()
+        } else if let Some(audio_error) = error.downcast_ref::<crate::llm::media::AudioInputError>() {
+            audio_error.to_string()
         } else if let Some(gemini_error) =
             error.downcast_ref::<crate::llm::gemini::GeminiTextResponseError>()
         {

@@ -923,6 +923,30 @@ data: {"type":"response.failed","response":{"id":"resp1","error":{"message":"bac
 }
 
 #[test]
+fn audio_sse_errors_keep_only_recognized_codes() {
+    for (event, expected) in [
+        (
+            json!({"type":"error","code":"audio_too_large","message":"private"}),
+            "audio_too_large",
+        ),
+        (
+            json!({"type":"response.failed","response":{"error":{"code":"audio_too_long","message":"private"}}}),
+            "audio_too_long",
+        ),
+        (
+            json!({"type":"error","error":{"code":"private","message":"private"}}),
+            "message_present=true",
+        ),
+    ] {
+        let error = parse_sse_responses_body(&format!("data: {event}\n\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected));
+        assert!(!error.contains("private"));
+    }
+}
+
+#[test]
 fn provider_error_summary_does_not_retain_remote_message_or_body() {
     let secret = "user prompt and bearer token";
     let json_body = format!(
@@ -1431,6 +1455,21 @@ async fn codex_usage_limit_sets_the_quota_hold_and_is_not_retried() {
     assert_eq!(hold.until, limit.until);
     assert_eq!(hold.account_id.as_deref(), Some("acct-quota"));
     server.join().expect("exactly one request was served");
+}
+
+#[test]
+fn codex_duration_limit_is_per_clip_and_allows_unknown_durations() {
+    let mut config = model_config(ThirdPartyProvider::OpenAICodex, "gpt-6.3-astra");
+    config.audio = true;
+    let mut file = MediaFile::new(vec![1], "audio/mp4".into(), MediaKind::Audio, None);
+    validate_audio_duration(&config, std::slice::from_ref(&file)).unwrap();
+    file.audio_duration = Some(std::time::Duration::from_secs(1200));
+    validate_audio_duration(&config, &[file.clone(), file.clone()]).unwrap();
+    for seconds in [1201, 1560] {
+        file.audio_duration = Some(std::time::Duration::from_secs(seconds));
+        let error = validate_audio_duration(&config, std::slice::from_ref(&file)).unwrap_err();
+        assert!(error.is::<crate::llm::media::AudioInputError>());
+    }
 }
 
 #[test]

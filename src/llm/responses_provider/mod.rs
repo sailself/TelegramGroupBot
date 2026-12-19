@@ -22,6 +22,23 @@ use sse::{extract_response_text, response_output_items_slice};
 use tool_loop::responses_completion_with_tool_runtime;
 use transport::{build_request_details, call_provider_api, CodexTurnState, ResponsesApiResult};
 
+fn validate_audio_duration(config: &ThirdPartyModelConfig, files: &[MediaFile]) -> Result<()> {
+    // The Responses limit applies to each recording, not their combined length.
+    const MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+    if config.provider == crate::config::ThirdPartyProvider::OpenAICodex
+        && config.audio
+        && files.iter().any(|file| {
+            file.kind == MediaKind::Audio
+                && file
+                    .audio_duration
+                    .is_some_and(|duration| duration > MAX_DURATION)
+        })
+    {
+        return Err(crate::llm::media::AudioInputError::CodexDuration.into());
+    }
+    Ok(())
+}
+
 /// Answer with an OpenAI Responses provider. `tools` runs the shared tool
 /// loop over that runtime's budget, letting Codex use its native web search
 /// where the profile allows; `None` is a single request without tools.
@@ -38,6 +55,7 @@ pub async fn call_responses_provider(
     explicit_codex: Option<&ResolvedExplicitCodexModel>,
     codex_prompt_style: crate::llm::CodexPromptStyle,
 ) -> Result<String> {
+    validate_audio_duration(model_config, media_files)?;
     let identity = CodexRequestIdentity::resolve_pinned(
         model_config,
         explicit_codex.map(|explicit| &explicit.record),
