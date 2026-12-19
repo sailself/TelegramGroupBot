@@ -168,7 +168,7 @@ pub async fn run_with_status_message<T>(
         };
         async move {
             let reported = retry_telegram("terminal command status", || {
-                bot.edit_message_text(chat_id, message_id, text.clone())
+                bot.edit_message_text(chat_id, message_id).text(text.clone())
             })
             .await;
             if let Err(report_error) = reported {
@@ -331,7 +331,8 @@ pub(crate) async fn edit_message_text_with_retry(
     text: &str,
 ) -> Result<()> {
     retry_telegram("edit_message_text", || {
-        bot.edit_message_text(chat_id, message_id, text.to_string())
+        bot.edit_message_text(chat_id, message_id)
+            .text(text.to_string())
     })
     .await?;
     Ok(())
@@ -623,11 +624,11 @@ mod status_tests {
             ),
         ];
         for (error, expected_text) in cases {
-            let expected_json = serde_json::to_vec(expected_text).unwrap();
+            let expected_field = format!("name=\"text\"\r\n\r\n{expected_text}\r\n");
             let server = TestServer::new(vec![ExpectedRequest::new(
                 "POST", "/bot123:test/EditMessageText",
                 response_with_status(200, br#"{"ok":true,"result":{"message_id":9,"date":0,"chat":{"id":1,"type":"private"}}}"#.to_vec()),
-            ).with_body_fragment(&expected_json)]);
+            ).with_body_fragment(expected_field.as_bytes())]);
             let bot = Bot::new("123:test").set_api_url(server.base_url());
             let original = error.to_string();
             let result =

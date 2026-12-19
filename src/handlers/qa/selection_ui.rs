@@ -197,8 +197,8 @@ pub(super) async fn process_timed_out_q_request_with_default_model(
                 .edit_message_text(
                     ChatId(request.chat_id),
                     MessageId(request.selection_message_id as i32),
-                    err.to_string(),
                 )
+                .text(err.to_string())
                 .reply_markup(InlineKeyboardMarkup::new(
                     Vec::<Vec<InlineKeyboardButton>>::new(),
                 ))
@@ -219,8 +219,10 @@ pub(super) async fn process_timed_out_q_request_with_default_model(
         .edit_message_text(
             ChatId(request.chat_id),
             MessageId(request.selection_message_id as i32),
-            format!("No model selected in time. Using {display_name}..."),
         )
+        .text(format!(
+            "No model selected in time. Using {display_name}..."
+        ))
         .reply_markup(InlineKeyboardMarkup::new(
             Vec::<Vec<InlineKeyboardButton>>::new(),
         ))
@@ -346,7 +348,8 @@ pub async fn model_selection_callback(
                 complete_command_timer(&mut timer, "error", None);
             }
             error!("Selected model is no longer available: {err:#}");
-            bot.edit_message_text(message.chat().id, message.id(), err.to_string())
+            bot.edit_message_text(message.chat().id, message.id())
+                .text(err.to_string())
                 .reply_markup(InlineKeyboardMarkup::new(
                     Vec::<Vec<InlineKeyboardButton>>::new(),
                 ))
@@ -368,7 +371,8 @@ pub async fn model_selection_callback(
         youtube_video_count,
     );
 
-    bot.edit_message_text(message.chat().id, message.id(), processing_text)
+    bot.edit_message_text(message.chat().id, message.id())
+        .text(processing_text)
         .reply_markup(InlineKeyboardMarkup::new(
             Vec::<Vec<InlineKeyboardButton>>::new(),
         ))

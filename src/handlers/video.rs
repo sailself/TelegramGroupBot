@@ -1037,8 +1037,7 @@ mod tests {
                 ]}
             }
         }});
-        let rich = RichUpdate::from_update(&mut update);
-        let vid = message(update["message"].clone());
+        let (vid, rich) = RichUpdate::project(message(update["message"].take()));
         assert_eq!(
             vid_request_text(&vid, &rich),
             Ok((
@@ -1055,7 +1054,7 @@ mod tests {
             ["frame", "second-frame", "attached"].map(|id| FileId(id.into()))
         );
 
-        let reply = &update["message"]["reply_to_message"];
+        let reply = vid.reply_to_message().unwrap();
         let vid2 = message(json!({"text": "/vid2", "reply_to_message": reply}));
         assert_eq!(command_prompt(&vid2, "/vid2", &rich), "A frozen lake");
         assert_eq!(
@@ -1327,7 +1326,7 @@ mod tests {
                 "/bot123:test/EditMessageText",
                 telegram_response(true, false),
             )
-            .with_body_fragment(br#""message_id":7"#)
+            .with_body_fragment(b"name=\"message_id\"\r\n\r\n7\r\n")
             .with_body_fragment(
                 b"Your video was generated and saved locally, but Telegram rejected its delivery.",
             )
@@ -1400,7 +1399,7 @@ mod tests {
                 "/bot123:test/EditMessageText",
                 telegram_response(true, false),
             )
-            .with_body_fragment(br#""message_id":7"#)
+            .with_body_fragment(b"name=\"message_id\"\r\n\r\n7\r\n")
             .with_body_fragment(b"Video delivered below."),
         ]);
         let bot = Bot::new("123:test").set_api_url(server.base_url());
@@ -1443,7 +1442,7 @@ mod tests {
                 "/bot123:test/EditMessageText",
                 telegram_response(false, false),
             )
-            .with_body_fragment(br#""message_id":7"#)
+            .with_body_fragment(b"name=\"message_id\"\r\n\r\n7\r\n")
             .with_body_fragment(b"Video delivered below."),
         ]);
         let bot = Bot::new("123:test").set_api_url(server.base_url());

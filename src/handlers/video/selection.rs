@@ -3,13 +3,13 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
 use teloxide::prelude::*;
-use teloxide::requests::{JsonRequest, Payload};
 use teloxide::types::{
     CallbackQueryId, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ReplyParameters,
 };
+use teloxide::types::{EphemeralMessageId, EphemeralMessageParameters};
 use tokio::sync::mpsc;
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::debug;
@@ -151,51 +151,10 @@ fn keyboard(key: &str, image_count: usize, options: Vid2Options) -> InlineKeyboa
     )
 }
 
-// Teloxide 0.17 predates Telegram's ephemeral message methods and fields.
-// These requests still use the configured Bot API client and error handling.
-#[derive(Serialize)]
-#[serde(transparent)]
-struct SendEphemeralMenu(Value);
-
-impl Payload for SendEphemeralMenu {
-    type Output = SentEphemeralMenu;
-    const NAME: &'static str = "sendMessage";
-}
-
-#[derive(Deserialize)]
-struct SentEphemeralMenu {
-    ephemeral_message_id: Option<i64>,
-    message_id: Option<i32>,
-}
-
-#[derive(Serialize)]
-struct EditEphemeralMenu {
-    #[serde(flatten)]
-    target: EphemeralTarget,
-    reply_markup: InlineKeyboardMarkup,
-}
-
-impl Payload for EditEphemeralMenu {
-    type Output = bool;
-    const NAME: &'static str = "editEphemeralMessageReplyMarkup";
-}
-
-#[derive(Clone, Copy, Serialize)]
-struct EphemeralTarget {
-    chat_id: ChatId,
-    receiver_user_id: UserId,
-    ephemeral_message_id: i64,
-}
-
-impl Payload for EphemeralTarget {
-    type Output = bool;
-    const NAME: &'static str = "deleteEphemeralMessage";
-}
-
 struct MenuSurface {
     chat_id: ChatId,
     owner: UserId,
-    ephemeral: Option<EphemeralTarget>,
+    ephemeral: Option<EphemeralMessageId>,
     regular: Option<MessageId>,
     try_overlay: bool,
 }
@@ -218,38 +177,7 @@ impl MenuSurface {
             regular: None,
             try_overlay: can_overlay,
         };
-        if can_overlay {
-            let mut body = json!({
-                "chat_id": chat_id,
-                "text": text,
-                "reply_parameters": ReplyParameters::new(command.id),
-                "reply_markup": markup,
-                "ephemeral_message_parameters": {"receiver_user_id": owner}
-            });
-            if let Some(thread_id) = thread_id {
-                body["message_thread_id"] = json!(thread_id);
-            }
-            // An admin bot can send directly to the requester. A non-admin
-            // bot can open the private overlay after the requester's first tap.
-            if let Ok(Ok(sent)) = timeout(
-                MENU_API_TIMEOUT,
-                JsonRequest::new(bot.clone(), SendEphemeralMenu(body)),
-            )
-            .await
-            {
-                if let Some(id) = sent.ephemeral_message_id {
-                    menu.ephemeral = Some(menu.target(id));
-                    menu.try_overlay = false;
-                    return Ok(menu);
-                }
-                // Older servers can ignore the ephemeral field and send a normal message.
-                if let Some(id) = sent.message_id.filter(|id| *id > 0) {
-                    menu.regular = Some(MessageId(id));
-                    return Ok(menu);
-                }
-            }
-        }
-        let sent = retry_telegram("vid2 send settings", || {
+        let request = || {
             let request = bot
                 .send_message(chat_id, text)
                 .reply_parameters(ReplyParameters::new(command.id))
@@ -258,18 +186,27 @@ impl MenuSurface {
                 Some(thread_id) => request.message_thread_id(thread_id),
                 None => request,
             }
-        })
-        .await?;
+        };
+        if can_overlay {
+            // Non-admin bots can retry privately after the requester's first tap.
+            let overlay =
+                request().ephemeral_message_parameters(EphemeralMessageParameters::for_user(owner));
+            if let Ok(Ok(sent)) = timeout(MENU_API_TIMEOUT, overlay).await {
+                if let Some(id) = sent.ephemeral_message_id {
+                    menu.ephemeral = Some(id);
+                    menu.try_overlay = false;
+                    return Ok(menu);
+                }
+                // Older servers can ignore the field and send a normal message.
+                if sent.id.0 > 0 {
+                    menu.regular = Some(sent.id);
+                    return Ok(menu);
+                }
+            }
+        }
+        let sent = retry_telegram("vid2 send settings", request).await?;
         menu.regular = Some(sent.id);
         Ok(menu)
-    }
-
-    fn target(&self, ephemeral_message_id: i64) -> EphemeralTarget {
-        EphemeralTarget {
-            chat_id: self.chat_id,
-            receiver_user_id: self.owner,
-            ephemeral_message_id,
-        }
     }
 
     async fn update(
@@ -281,22 +218,18 @@ impl MenuSurface {
         changed: bool,
     ) {
         if std::mem::take(&mut self.try_overlay) {
-            let body = json!({
-                "text": text,
-                "reply_markup": markup,
-                "ephemeral_message_parameters": {
-                    "callback_query_id": query_id,
-                    "replace_callback_query_message": true
-                }
-            });
-            if let Ok(Ok(sent)) = timeout(
-                MENU_API_TIMEOUT,
-                JsonRequest::new(bot.clone(), SendEphemeralMenu(body)),
-            )
-            .await
-            {
+            // Callback-only sends ignore chat_id. Avoid a second public menu
+            // if an older server ignores the ephemeral parameters instead.
+            let overlay = bot
+                .send_message(ChatId(0), text)
+                .reply_markup(markup.clone())
+                .ephemeral_message_parameters(
+                    EphemeralMessageParameters::for_callback(query_id)
+                        .replace_callback_query_message(),
+                );
+            if let Ok(Ok(sent)) = timeout(MENU_API_TIMEOUT, overlay).await {
                 if let Some(id) = sent.ephemeral_message_id {
-                    self.ephemeral = Some(self.target(id));
+                    self.ephemeral = Some(id);
                     return;
                 }
             }
@@ -305,14 +238,10 @@ impl MenuSurface {
             return;
         }
         if let Some(target) = self.ephemeral {
-            let edit = EditEphemeralMenu {
-                target,
-                reply_markup: markup,
-            };
-            if !matches!(
-                timeout(MENU_API_TIMEOUT, JsonRequest::new(bot.clone(), edit)).await,
-                Ok(Ok(true))
-            ) {
+            let edit = bot
+                .edit_ephemeral_message_reply_markup(self.chat_id, self.owner, target)
+                .reply_markup(markup);
+            if !matches!(timeout(MENU_API_TIMEOUT, edit).await, Ok(Ok(_))) {
                 debug!("Could not update the ephemeral Vid2 settings menu");
             }
         } else if let Some(id) = self.regular {
@@ -328,7 +257,11 @@ impl MenuSurface {
     async fn close(self, bot: &Bot) {
         let delete_ephemeral = async {
             if let Some(target) = self.ephemeral {
-                let _ = timeout(MENU_API_TIMEOUT, JsonRequest::new(bot.clone(), target)).await;
+                let _ = timeout(
+                    MENU_API_TIMEOUT,
+                    bot.delete_ephemeral_message(self.chat_id, self.owner, target),
+                )
+                .await;
             }
         };
         let delete_regular = async {
@@ -338,7 +271,8 @@ impl MenuSurface {
                     Ok(Ok(_))
                 ) {
                     let edit = bot
-                        .edit_message_text(self.chat_id, id, "Vid2 settings closed.")
+                        .edit_message_text(self.chat_id, id)
+                        .text("Vid2 settings closed.")
                         .reply_markup(InlineKeyboardMarkup::default());
                     let _ = timeout(MENU_API_TIMEOUT, edit).await;
                 }
@@ -511,14 +445,14 @@ mod tests {
     async fn direct_ephemeral_menu_times_out_to_multi_image_defaults_and_cleans_up() {
         let server = TestServer::new(vec![
             telegram(
-                "sendMessage",
+                "SendMessage",
                 200,
-                br#"{"ok":true,"result":{"message_id":0,"ephemeral_message_id":29}}"#,
+                br#"{"ok":true,"result":{"message_id":0,"date":100,"chat":{"id":-23,"type":"group","title":"Group"},"text":"Settings","ephemeral_message_id":29}}"#,
             )
             .with_body_fragment(br#""ephemeral_message_parameters":{"receiver_user_id":10}"#)
             .with_body_fragment(br#""callback_data":"vid2:-23:42:go""#),
             telegram(
-                "deleteEphemeralMessage",
+                "DeleteEphemeralMessage",
                 200,
                 br#"{"ok":true,"result":true}"#,
             )
@@ -545,17 +479,18 @@ mod tests {
     async fn a_non_admin_bot_can_open_and_edit_the_requesters_private_overlay() {
         let server = TestServer::with_unordered_expectations(
             vec![
-                telegram("sendMessage", 400, br#"{"ok":false,"error_code":400,"description":"Bad Request: administrator rights required"}"#)
+                telegram("SendMessage", 400, br#"{"ok":false,"error_code":400,"description":"Bad Request: administrator rights required"}"#)
                     .with_body_fragment(br#""ephemeral_message_parameters""#),
                 telegram("SendMessage", 200, br#"{"ok":true,"result":{"message_id":7,"date":100,"chat":{"id":-23,"type":"group","title":"Group"},"text":"settings"}}"#),
-                telegram("sendMessage", 200, br#"{"ok":true,"result":{"message_id":0,"ephemeral_message_id":19}}"#)
+                telegram("SendMessage", 200, br#"{"ok":true,"result":{"message_id":0,"date":100,"chat":{"id":-23,"type":"group","title":"Group"},"text":"Settings","ephemeral_message_id":19}}"#)
+                    .with_body_fragment(br#""chat_id":0"#)
                     .with_body_fragment(br#""callback_query_id":"tap-10-nsfw""#)
                     .with_body_fragment(br#""replace_callback_query_message":true"#)
                     .with_body_fragment(br#""callback_data":"vid2:-23:42:s10""#),
-                telegram("editEphemeralMessageReplyMarkup", 200, br#"{"ok":true,"result":true}"#)
+                telegram("EditEphemeralMessageReplyMarkup", 200, br#"{"ok":true,"result":true}"#)
                     .with_body_fragment(br#""ephemeral_message_id":19"#)
                     .with_body_fragment("✓ Ref2Va".as_bytes()),
-                telegram("editEphemeralMessageReplyMarkup", 200, br#"{"ok":true,"result":true}"#)
+                telegram("EditEphemeralMessageReplyMarkup", 200, br#"{"ok":true,"result":true}"#)
                     .with_body_fragment("✓ 2.0×".as_bytes()),
             ],
             vec![
@@ -565,7 +500,7 @@ mod tests {
                 telegram("AnswerCallbackQuery", 200, br#"{"ok":true,"result":true}"#).with_body_fragment(b"tap-10-s20"),
                 telegram("AnswerCallbackQuery", 200, br#"{"ok":true,"result":true}"#).with_body_fragment(b"tap-10-go"),
                 telegram("DeleteMessage", 200, br#"{"ok":true,"result":true}"#).with_body_fragment(br#""message_id":7"#),
-                telegram("deleteEphemeralMessage", 200, br#"{"ok":true,"result":true}"#).with_body_fragment(br#""ephemeral_message_id":19"#),
+                telegram("DeleteEphemeralMessage", 200, br#"{"ok":true,"result":true}"#).with_body_fragment(br#""ephemeral_message_id":19"#),
             ],
         );
         let bot = Bot::new("123:test").set_api_url(server.base_url());

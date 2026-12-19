@@ -365,11 +365,11 @@ async fn generate_request_image_with_gemini(
     bot.edit_message_text(
         ChatId(request.chat_id),
         MessageId(request.selection_message_id as i32),
-        format!(
-            "{status_prefix}Generating your image with {} at {} resolution with {aspect}...",
-            CONFIG.gemini.image_model, final_resolution
-        ),
     )
+    .text(format!(
+        "{status_prefix}Generating your image with {} at {} resolution with {aspect}...",
+        CONFIG.gemini.image_model, final_resolution
+    ))
     .await?;
     Ok((
         CONFIG.gemini.image_model.clone(),
@@ -407,8 +407,8 @@ async fn finalize_image_request(
                     .edit_message_text(
                         ChatId(request.chat_id),
                         MessageId(request.selection_message_id as i32),
-                        err,
                     )
+                    .text(err)
                     .await;
                 return Ok(());
             }
@@ -419,8 +419,8 @@ async fn finalize_image_request(
             .edit_message_text(
                 ChatId(request.chat_id),
                 MessageId(request.selection_message_id as i32),
-                "Gemini image generation is disabled. Please choose another image model.",
             )
+            .text("Gemini image generation is disabled. Please choose another image model.")
             .await;
         return Ok(());
     }
@@ -445,8 +445,8 @@ async fn finalize_image_request(
                 .edit_message_text(
                     ChatId(request.chat_id),
                     MessageId(request.selection_message_id as i32),
-                    text,
                 )
+                .text(text)
                 .await;
             return Ok(());
         }
@@ -471,12 +471,9 @@ async fn finalize_image_request(
             let _heavy_permit = _heavy_permit;
 
             let (prompt, caption_prompt) = if let Some(portrait) = persona_portrait {
-                bot.edit_message_text(
-                    ChatId(request.chat_id),
-                    processing_message_id,
-                    "Creating your image prompt...",
-                )
-                .await?;
+                bot.edit_message_text(ChatId(request.chat_id), processing_message_id)
+                    .text("Creating your image prompt...")
+                    .await?;
                 let typing_chat_action = start_chat_action_heartbeat(
                     bot.clone(),
                     ChatId(request.chat_id),
@@ -523,16 +520,13 @@ async fn finalize_image_request(
                         .filter(|size| crate::llm::codex_image::is_supported_codex_image_size(size))
                         .map(|size| size.to_string());
                     let model_name = crate::llm::codex_image::codex_image_display_model();
-                    bot.edit_message_text(
-                        ChatId(request.chat_id),
-                        processing_message_id,
-                        if let Some(size) = size.as_deref() {
+                    bot.edit_message_text(ChatId(request.chat_id), processing_message_id)
+                        .text(if let Some(size) = size.as_deref() {
                             format!("Generating your image with {} at {}...", model_name, size)
                         } else {
                             format!("Generating your image with {}...", model_name)
-                        },
-                    )
-                    .await?;
+                        })
+                        .await?;
                     (
                         model_name,
                         generate_image_with_codex(
@@ -1183,13 +1177,13 @@ mod tests {
                 ]}
             }
         }});
-        let rich = RichUpdate::from_update(&mut update);
         for (prefix, text, expected) in [
             ("/img", "/img", "A white owl"),
             ("/img2", "/img2 paint it", "A white owl\n\npaint it"),
         ] {
             update["message"]["text"] = json!(text);
-            let message: Message = serde_json::from_value(update["message"].clone()).unwrap();
+            let (message, rich) =
+                RichUpdate::project(serde_json::from_value(update["message"].clone()).unwrap());
             let (context, _permit) = prepare_image_request(&bot, &state, &message, prefix, &rich)
                 .await
                 .unwrap();

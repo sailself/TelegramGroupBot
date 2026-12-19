@@ -26,7 +26,9 @@ async fn edit_text_with_retry(
     parse_mode: Option<ParseMode>,
 ) -> Result<()> {
     retry_telegram("edit_message_text", || {
-        let request = bot.edit_message_text(chat_id, message_id, text.to_string());
+        let request = bot
+            .edit_message_text(chat_id, message_id)
+            .text(text.to_string());
         match parse_mode {
             Some(mode) => request.parse_mode(mode),
             None => request,

@@ -204,8 +204,8 @@ mod tests {
             "chat": {"id": 10, "type": "private"},
             "rich_message": {"blocks": [{"type": "paragraph", "text": text}]}
         }});
-        let rich = RichUpdate::from_update(&mut update);
-        let message = serde_json::from_value(update["message"].take()).unwrap();
+        let (message, rich) =
+            RichUpdate::project(serde_json::from_value(update["message"].take()).unwrap());
         (message, rich)
     }
 

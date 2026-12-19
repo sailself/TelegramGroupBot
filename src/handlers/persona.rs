@@ -113,12 +113,9 @@ pub async fn profileme_handler(
                 .await?;
 
             if history.is_empty() {
-                bot.edit_message_text(
-                    message.chat.id,
-                    processing_message.id,
-                    "I don't have enough of your messages in this chat yet.",
-                )
-                .await?;
+                bot.edit_message_text(message.chat.id, processing_message.id)
+                    .text("I don't have enough of your messages in this chat yet.")
+                    .await?;
                 return Ok(());
             }
             let audit_context = create_command_audit_context(&state, &message, "profileme").await;
@@ -296,7 +293,8 @@ pub async fn paintme_handler(
                 "Generating your image..."
             };
             let _ = bot
-                .edit_message_text(message.chat.id, processing_message.id, status_text)
+                .edit_message_text(message.chat.id, processing_message.id)
+                .text(status_text)
                 .await;
             let _photo_chat_action =
                 start_chat_action_heartbeat(bot.clone(), message.chat.id, ChatAction::UploadPhoto);

@@ -772,7 +772,6 @@ mod tests {
     async fn generation_reads_telegraph_links_from_commands_and_direct_reply_entities() {
         use crate::handlers::enrichment::generation_telegraph_context;
         use crate::utils::telegram::rich_message::RichUpdate;
-        use teloxide::types::Message;
 
         let mut update = json!({"message": {
             "message_id": 3, "date": 1, "chat": {"id": 1, "type": "private"},
@@ -807,8 +806,8 @@ mod tests {
                 },
             );
         }
-        RichUpdate::from_update(&mut update);
-        let message: Message = serde_json::from_value(update["message"].clone()).unwrap();
+        let (message, _) =
+            RichUpdate::project(serde_json::from_value(update["message"].clone()).unwrap());
         let context = generation_telegraph_context(&message).await;
         assert!(context.contains("a forest at dawn"));
         assert_eq!(context.matches("make it foggy").count(), 1);
@@ -821,7 +820,8 @@ mod tests {
             "caption": "🧭 setting",
             "caption_entities": [{"type": "text_link", "offset": 3, "length": 7, "url": "https://telegra.ph/Generation-Setting-01-02"}]
         });
-        let message: Message = serde_json::from_value(update["message"].clone()).unwrap();
+        let (message, _) =
+            RichUpdate::project(serde_json::from_value(update["message"].clone()).unwrap());
         assert!(generation_telegraph_context(&message)
             .await
             .contains("a forest at dawn"));

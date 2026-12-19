@@ -600,8 +600,8 @@ pub(super) async fn process_request(
         bot.edit_message_text(
             ChatId(request.chat_id),
             MessageId(request.selection_message_id as i32),
-            "Gemini is disabled or not configured. Please choose another model.",
         )
+        .text("Gemini is disabled or not configured. Please choose another model.")
         .reply_markup(InlineKeyboardMarkup::new(
             Vec::<Vec<InlineKeyboardButton>>::new(),
         ))
@@ -626,8 +626,10 @@ pub(super) async fn process_request(
                 bot.edit_message_text(
                     ChatId(request.chat_id),
                     MessageId(request.selection_message_id as i32),
-                    chat_search_rebuilding_message(qa_mode_command_name(request.mode)),
                 )
+                .text(chat_search_rebuilding_message(qa_mode_command_name(
+                    request.mode,
+                )))
                 .await?;
                 return Ok(());
             }
@@ -670,8 +672,8 @@ pub(super) async fn process_request(
                 .edit_message_text(
                     ChatId(request.chat_id),
                     MessageId(request.selection_message_id as i32),
-                    stand_in.status_text(&stand_in_name),
                 )
+                .text(stand_in.status_text(&stand_in_name))
                 .await;
             answer_request(
                 bot,
@@ -762,7 +764,7 @@ async fn answer_request(
     })?;
 
     if response.trim().is_empty() {
-        bot.edit_message_text(ChatId(request.chat_id), MessageId(request.selection_message_id as i32), "I couldn't find an answer to your question. Please try rephrasing or asking something else.")
+        bot.edit_message_text(ChatId(request.chat_id), MessageId(request.selection_message_id as i32)).text("I couldn't find an answer to your question. Please try rephrasing or asking something else.")
             .await?;
         return Ok(());
     }
