@@ -317,6 +317,8 @@ After updating configuration, restart the bot and inspect startup validation war
 - `OPENAI_CODEX_BASE_URL` - Default: `https://chatgpt.com/backend-api/codex`.
 - `OPENAI_CODEX_ORIGINATOR` - Request originator header. Default: `codex_cli_rs`.
 - `OPENAI_CODEX_CLIENT_VERSION` - Codex model-catalog compatibility version sent to `/models`. Default: `0.177.0`.
+- Gemini accepts M4A audio. The bot sends Telegram’s `audio/mp4` and `audio/x-m4a` aliases as `audio/m4a`.
+- When Telegram supplies a duration for an audio or voice message, the bot checks the [20-minute limit per Codex recording](https://developers.openai.com/api/docs/guides/audio-understanding) before sending. For longer recordings, choose Gemini or split the file.
 - Codex models whose catalog advertises `audio` input (such as `gpt-6.3-astra`) also accept Telegram audio and voice inputs (`wav`, `mp3`, `m4a`, `webm`, `ogg`).
 - `OPENAI_CODEX_WEB_SEARCH_MODE` - Native Codex web search mode: `live`, `cached`, or `disabled`. Default: `live`.
 - `OPENAI_CODEX_WEB_SEARCH_CONTEXT_SIZE` - Optional native Codex web search context size (for example `low`, `medium`, `high`).

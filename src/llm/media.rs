@@ -119,8 +119,18 @@ pub enum MediaKind {
     Document,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AudioInputError {
+    #[error("Codex supports up to 20 minutes per recording. Choose Gemini or split the audio into shorter clips.")]
+    CodexDuration,
+    #[error("Gemini could not use this audio attachment. Please send a non-empty M4A, MP3, WAV or FLAC file.")]
+    GeminiAudio,
+}
+
 #[derive(Debug, Clone)]
 pub struct MediaFile {
+    /// Sender-reported duration, when Telegram provides it for audio or voice.
+    pub audio_duration: Option<Duration>,
     pub bytes: Arc<Vec<u8>>,
     pub mime_type: String,
     pub kind: MediaKind,
@@ -135,6 +145,7 @@ impl MediaFile {
         display_name: Option<String>,
     ) -> Self {
         Self {
+            audio_duration: None,
             bytes: Arc::new(bytes),
             mime_type,
             kind,

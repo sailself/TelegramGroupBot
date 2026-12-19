@@ -51,6 +51,23 @@ impl fmt::Display for SseParseError {
 
 impl std::error::Error for SseParseError {}
 
+// Only report known codes. Provider messages and arbitrary code values can
+// contain private input, including fragments of the recording.
+fn audio_error_detail(event: &Value) -> &'static str {
+    let code = event
+        .pointer("/response/error/code")
+        .or_else(|| event.pointer("/error/code"))
+        .or_else(|| event.get("code"))
+        .and_then(Value::as_str);
+    match code {
+        Some("audio_too_large") => ", code=audio_too_large",
+        Some("audio_too_long") => ", code=audio_too_long",
+        Some("invalid_audio") => ", code=invalid_audio",
+        Some("unsupported_audio_format") => ", code=unsupported_audio_format",
+        _ => "",
+    }
+}
+
 fn classify_incomplete_reason(value: Option<&str>) -> &'static str {
     match value {
         Some("max_output_tokens") => "max_output_tokens",
@@ -161,7 +178,8 @@ pub(super) fn parse_sse_responses_body(body: &str) -> std::result::Result<Value,
                     })
                     .is_some();
                 terminal_error = Some(SseParseError::Failed(format!(
-                    "response_failed(message_present={message_present})"
+                    "response_failed(message_present={message_present}{})",
+                    audio_error_detail(&value)
                 )));
             }
             Some("error") => {
@@ -171,7 +189,8 @@ pub(super) fn parse_sse_responses_body(body: &str) -> std::result::Result<Value,
                     .or_else(|| value.get("message").and_then(|value| value.as_str()))
                     .is_some();
                 terminal_error = Some(SseParseError::Failed(format!(
-                    "error_event(message_present={message_present})"
+                    "error_event(message_present={message_present}{})",
+                    audio_error_detail(&value)
                 )));
             }
             _ => {}
