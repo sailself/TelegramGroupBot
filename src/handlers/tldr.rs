@@ -270,11 +270,7 @@ async fn run_tldr(bot: Bot, state: AppState, job: TldrJob, model: ChosenAgentMod
         );
     }
     if summary_text.trim().is_empty() {
-        bot.edit_message_text(
-            chat_id,
-            status_message_id,
-            "Failed to generate a summary. Please try again later.",
-        )
+        bot.edit_message_text(chat_id, status_message_id).text("Failed to generate a summary. Please try again later.")
         .await?;
         complete_command_timer(&mut timer, "error", Some("empty_summary".to_string()));
         return Ok(());
@@ -283,11 +279,7 @@ async fn run_tldr(bot: Bot, state: AppState, job: TldrJob, model: ChosenAgentMod
     let mut infographic_url = None;
     if CONFIG.agents.enable_tldr_infographic {
         let _ = bot
-            .edit_message_text(
-                chat_id,
-                status_message_id,
-                "Summary generated. Generating infographic...",
-            )
+            .edit_message_text(chat_id, status_message_id).text("Summary generated. Generating infographic...")
             .await;
 
         let infographic_prompt = format!(
@@ -361,11 +353,7 @@ Use the same language as the summary text for any labels.\
 
     if CONFIG.agents.enable_tldr_infographic {
         let _ = bot
-            .edit_message_text(
-                chat_id,
-                status_message_id,
-                "Infographic step completed. Finalizing response...",
-            )
+            .edit_message_text(chat_id, status_message_id).text("Infographic step completed. Finalizing response...")
             .await;
     }
 

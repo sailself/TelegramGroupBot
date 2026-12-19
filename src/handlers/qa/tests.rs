@@ -438,7 +438,8 @@ async fn rich_reply_delivers_text_and_all_fourteen_slides_to_qa() {
     use crate::handlers::media::{collect_message_media, MediaCollectionOptions};
     use crate::llm::media::MediaKind;
     use crate::test_support::{response_with_content_length, ExpectedRequest, TestServer};
-    use crate::utils::telegram::polling::{RichPolling, RichUpdates};
+    use crate::utils::telegram::polling::safe_polling;
+    use crate::utils::telegram::rich_message::RichUpdate;
     use futures_util::StreamExt;
     use teloxide::types::{AllowedUpdate, UpdateKind};
     use teloxide::update_listeners::{AsUpdateStream, UpdateListener};
@@ -460,6 +461,7 @@ async fn rich_reply_delivers_text_and_all_fourteen_slides_to_qa() {
     let batch = json!({
         "ok": true,
         "result": [
+            {"update_id": 99, "future_update": {"text": "ignored"}},
             {"update_id": 100, "message": {
                 "message_id": 42, "date": 123, "chat": fixture_chat, "from": fixture_user,
                 "text": "/q How many photos?",
@@ -537,18 +539,17 @@ async fn rich_reply_delivers_text_and_all_fourteen_slides_to_qa() {
 
     let server = TestServer::with_unordered_expectations(expected, file_lookups);
     let bot = Bot::new("fixture-token").set_api_url(server.base_url());
-    let rich_updates = RichUpdates::default();
-    let mut listener = RichPolling::new(bot.clone(), rich_updates.clone()).await;
+    let mut listener = safe_polling(bot.clone()).await;
     listener.hint_allowed_updates(
         &mut [AllowedUpdate::Message, AllowedUpdate::CallbackQuery].into_iter(),
     );
     let stop = listener.stop_token();
-    let mut stream = listener.as_stream();
+    let mut stream = std::pin::pin!(listener.as_stream());
     let update = stream.next().await.unwrap().unwrap();
-    let rich = rich_updates.take(update.id);
     let UpdateKind::Message(message) = update.kind else {
         panic!("expected a Telegram message");
     };
+    let (message, rich) = RichUpdate::project(message);
     assert_eq!(message.text(), Some("/q How many photos?"));
     let reply = message.reply_to_message().unwrap();
     let (text, urls) = reply_link_inputs(reply, &Default::default()).unwrap();

@@ -52,6 +52,8 @@ A Rust rewrite of TelegramGroupHelperBot focused on performance and lower resour
 - `src/utils/` - Logging, timing, and HTTP helpers.
 
 ## Setup (local)
+The `teloxide` dependency is pinned to [Teloxidium](https://github.com/sailself/teloxidium) 0.29.0 for rich messages and ephemeral menus. Cargo fetches the fork from GitHub on the first build. No sibling checkout is required.
+
 1. Install Rust 1.88 or newer (the Docker build uses Rust 1.92).
 2. Create a `.env` file in the project root (see below).
 3. Optional: create `allowed_chat.txt` if you want to restrict access.

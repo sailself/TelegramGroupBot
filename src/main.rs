@@ -37,7 +37,7 @@ use handlers::qa::MODEL_CALLBACK_PREFIX;
 use handlers::{media, qa};
 use state::AppState;
 use utils::logging::init_logging;
-use utils::telegram::polling::{RichPolling, RichUpdates};
+use utils::telegram::polling::safe_polling;
 use utils::telegram::rich_message::RichUpdate;
 
 // rustc 1.100 flags the `String` argument parsing that teloxide-macros
@@ -244,23 +244,23 @@ async fn main() -> HandlerResult {
         );
     }
 
-    let rich_updates = RichUpdates::default();
-    let listener = RichPolling::new(bot.clone(), rich_updates.clone()).await;
+    let listener = safe_polling(bot.clone()).await;
 
-    let command_handler = dptree::filter(|rich: RichUpdate| rich.message.is_none())
+    let command_handler = dptree::filter(|msg: Message| msg.rich_message().is_none())
         .filter_command::<Command>()
         .endpoint(handle_command);
 
     let message_handler = Update::filter_message()
-        .map(move |update: Update| rich_updates.take(update.id))
         .branch(command_handler)
         .branch(
             dptree::filter(|msg: Message| msg.media_group_id().is_some())
                 .endpoint(handle_media_group),
         )
         .branch(
-            dptree::filter(|msg: Message| msg.text().is_some() || msg.caption().is_some())
-                .endpoint(handle_text_message),
+            dptree::filter(|msg: Message| {
+                msg.text().is_some() || msg.caption().is_some() || msg.rich_message().is_some()
+            })
+            .endpoint(handle_text_message),
         )
         .endpoint(ignore_message);
 
@@ -272,6 +272,7 @@ async fn main() -> HandlerResult {
 
     Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![state])
+        .default_handler(|_| async {})
         .enable_ctrlc_handler()
         .build()
         .dispatch_with_listener(
@@ -293,8 +294,8 @@ async fn handle_command(
     state: AppState,
     message: Message,
     command: Command,
-    rich: RichUpdate,
 ) -> HandlerResult {
+    let (message, rich) = RichUpdate::project(message);
     fn optional_arg(arg: String) -> Option<String> {
         if arg.trim().is_empty() {
             None
@@ -524,12 +525,8 @@ async fn handle_media_group(state: AppState, message: Message) -> HandlerResult 
     Ok(())
 }
 
-async fn handle_text_message(
-    bot: Bot,
-    state: AppState,
-    message: Message,
-    rich: RichUpdate,
-) -> HandlerResult {
+async fn handle_text_message(bot: Bot, state: AppState, message: Message) -> HandlerResult {
+    let (message, rich) = RichUpdate::project(message);
     if let Some(text) = utils::telegram::message_text_or_caption(&message) {
         if text.trim_start().starts_with('/') && rich.message.is_none() {
             return Ok(());

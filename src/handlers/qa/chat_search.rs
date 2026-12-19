@@ -180,7 +180,8 @@ async fn send_chat_search_response(
     let mut chunks_iter = chunks.into_iter();
     let first_chunk = chunks_iter.next().unwrap_or_default();
 
-    bot.edit_message_text(chat_id, message_id, first_chunk)
+    bot.edit_message_text(chat_id, message_id)
+        .text(first_chunk)
         .parse_mode(ParseMode::Html)
         .await?;
 

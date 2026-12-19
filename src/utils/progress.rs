@@ -121,11 +121,8 @@ impl ProgressReporter {
     async fn try_edit(&mut self, text: &str) -> EditOutcome {
         match self
             .bot
-            .edit_message_text(
-                self.chat_id,
-                self.message_id,
-                status_with_note(text, self.note.as_deref()).into_owned(),
-            )
+            .edit_message_text(self.chat_id, self.message_id)
+            .text(status_with_note(text, self.note.as_deref()).into_owned())
             .await
         {
             Ok(_) => {

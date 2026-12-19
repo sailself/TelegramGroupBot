@@ -391,17 +391,15 @@ pub(crate) async fn announce_quota_stand_in(
     warn!("Codex usage limit reached; rerunning /{command} on {label}");
     // Best effort: the rerun reports into the same message either way.
     let _ = bot
-        .edit_message_text(
-            chat_id,
-            status_message_id,
-            status_with_note(&stand_in.status_text(&label), status_note).into_owned(),
-        )
+        .edit_message_text(chat_id, status_message_id)
+        .text(status_with_note(&stand_in.status_text(&label), status_note).into_owned())
         .await;
 }
 
 async fn close_picker(bot: &Bot, chat_id: ChatId, message_id: MessageId, text: &str) -> Result<()> {
     retry_telegram("close agent model picker", || {
-        bot.edit_message_text(chat_id, message_id, text.to_string())
+        bot.edit_message_text(chat_id, message_id)
+            .text(text.to_string())
             .reply_markup(InlineKeyboardMarkup::new(
                 Vec::<Vec<InlineKeyboardButton>>::new(),
             ))
@@ -736,10 +734,10 @@ mod tests {
             "/bot123:test/EditMessageText",
             edit_ok(),
         )
-        .with_body_fragment(br#""message_id":4"#)
+        .with_body_fragment(b"name=\"message_id\"\r\n\r\n4\r\n")
         .with_body_fragment(b"Fact-checking message with gpt-5.4 high...")
         .with_body_fragment(b"1 rich-message attachment could not be included")
-        .with_body_fragment(br#""reply_markup":{"inline_keyboard":[]}"#)]);
+        .with_body_fragment(b"name=\"reply_markup\"\r\n\r\n{\"inline_keyboard\":[]}\r\n")]);
         let bot = Bot::new("123:test").set_api_url(server.base_url());
         let state = AppState::new(
             crate::db::test_support::init_test_db("agent-model-picker-run").await,

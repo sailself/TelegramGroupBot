@@ -341,11 +341,8 @@ async fn expire_codex_selection_message(
     text: &'static str,
 ) {
     let _ = bot
-        .edit_message_text(
-            ChatId(chat_id),
-            MessageId(selection_message_id as i32),
-            text,
-        )
+        .edit_message_text(ChatId(chat_id), MessageId(selection_message_id as i32))
+        .text(text)
         .reply_markup(InlineKeyboardMarkup::new(
             Vec::<Vec<InlineKeyboardButton>>::new(),
         ))
@@ -786,15 +783,12 @@ pub async fn codex_admin_callback(bot: Bot, state: AppState, query: CallbackQuer
 
         match action {
             ReasoningAction::Expired => {
-                bot.edit_message_text(
-                    message.chat().id,
-                    message.id(),
-                    "This Codex reasoning request has expired.",
-                )
-                .reply_markup(InlineKeyboardMarkup::new(
-                    Vec::<Vec<InlineKeyboardButton>>::new(),
-                ))
-                .await?;
+                bot.edit_message_text(message.chat().id, message.id())
+                    .text("This Codex reasoning request has expired.")
+                    .reply_markup(InlineKeyboardMarkup::new(
+                        Vec::<Vec<InlineKeyboardButton>>::new(),
+                    ))
+                    .await?;
             }
             ReasoningAction::Ignore => {}
             ReasoningAction::Apply {
@@ -813,15 +807,14 @@ pub async fn codex_admin_callback(bot: Bot, state: AppState, query: CallbackQuer
                     Ok(updated) => updated,
                     Err(err) => {
                         warn!("Failed to save Codex reasoning selection: {:#}", err);
-                        bot.edit_message_text(
-                            message.chat().id,
-                            message.id(),
-                            "Codex reasoning update failed. Check the bot logs and try again.",
-                        )
-                        .reply_markup(InlineKeyboardMarkup::new(
-                            Vec::<Vec<InlineKeyboardButton>>::new(),
-                        ))
-                        .await?;
+                        bot.edit_message_text(message.chat().id, message.id())
+                            .text(
+                                "Codex reasoning update failed. Check the bot logs and try again.",
+                            )
+                            .reply_markup(InlineKeyboardMarkup::new(
+                                Vec::<Vec<InlineKeyboardButton>>::new(),
+                            ))
+                            .await?;
                         return Ok(());
                     }
                 };
@@ -829,16 +822,12 @@ pub async fn codex_admin_callback(bot: Bot, state: AppState, query: CallbackQuer
                     .clone()
                     .or_else(|| updated.default_reasoning_level.clone())
                     .unwrap_or_else(|| "backend default".to_string());
-                bot.edit_message_text(
-                    message.chat().id,
-                    message.id(),
-                    format!(
+                bot.edit_message_text(message.chat().id, message.id()).text(format!(
                         "Codex reasoning updated.\n\nModel: {}\nSelected reasoning: {}\nSaved override: {}",
                         display_name.unwrap_or(updated.display_name),
                         effective,
                         level.unwrap_or_else(|| "none (use model default)".to_string())
-                    ),
-                )
+                    ))
                 .reply_markup(InlineKeyboardMarkup::new(
                     Vec::<Vec<InlineKeyboardButton>>::new(),
                 ))
@@ -913,19 +902,17 @@ pub async fn codex_admin_callback(bot: Bot, state: AppState, query: CallbackQuer
 
     match action {
         CallbackAction::Expired => {
-            bot.edit_message_text(
-                message.chat().id,
-                message.id(),
-                "This Codex model request has expired.",
-            )
-            .reply_markup(InlineKeyboardMarkup::new(
-                Vec::<Vec<InlineKeyboardButton>>::new(),
-            ))
-            .await?;
+            bot.edit_message_text(message.chat().id, message.id())
+                .text("This Codex model request has expired.")
+                .reply_markup(InlineKeyboardMarkup::new(
+                    Vec::<Vec<InlineKeyboardButton>>::new(),
+                ))
+                .await?;
         }
         CallbackAction::Ignore => {}
         CallbackAction::ShowPage { text, keyboard } => {
-            bot.edit_message_text(message.chat().id, message.id(), text)
+            bot.edit_message_text(message.chat().id, message.id())
+                .text(text)
                 .reply_markup(keyboard)
                 .await?;
         }
@@ -935,15 +922,14 @@ pub async fn codex_admin_callback(bot: Bot, state: AppState, query: CallbackQuer
             account_id,
         } => {
             if runtime_models::current_codex_account_id().as_deref() != Some(account_id.as_str()) {
-                bot.edit_message_text(
-                    message.chat().id,
-                    message.id(),
-                    "This Codex model request has expired because the active account changed.",
-                )
-                .reply_markup(InlineKeyboardMarkup::new(
-                    Vec::<Vec<InlineKeyboardButton>>::new(),
-                ))
-                .await?;
+                bot.edit_message_text(message.chat().id, message.id())
+                    .text(
+                        "This Codex model request has expired because the active account changed.",
+                    )
+                    .reply_markup(InlineKeyboardMarkup::new(
+                        Vec::<Vec<InlineKeyboardButton>>::new(),
+                    ))
+                    .await?;
                 return Ok(());
             }
             let config =
@@ -951,27 +937,21 @@ pub async fn codex_admin_callback(bot: Bot, state: AppState, query: CallbackQuer
                     Ok((_record, config)) => config,
                     Err(err) => {
                         warn!("Failed to save Codex model selection: {:#}", err);
-                        bot.edit_message_text(
-                            message.chat().id,
-                            message.id(),
-                            "Codex model update failed. Check the bot logs and try again.",
-                        )
-                        .reply_markup(InlineKeyboardMarkup::new(
-                            Vec::<Vec<InlineKeyboardButton>>::new(),
-                        ))
-                        .await?;
+                        bot.edit_message_text(message.chat().id, message.id())
+                            .text("Codex model update failed. Check the bot logs and try again.")
+                            .reply_markup(InlineKeyboardMarkup::new(
+                                Vec::<Vec<InlineKeyboardButton>>::new(),
+                            ))
+                            .await?;
                         return Ok(());
                     }
                 };
-            bot.edit_message_text(
-                message.chat().id,
-                message.id(),
-                format_model_selection_confirmation(&model, &config.id),
-            )
-            .reply_markup(InlineKeyboardMarkup::new(
-                Vec::<Vec<InlineKeyboardButton>>::new(),
-            ))
-            .await?;
+            bot.edit_message_text(message.chat().id, message.id())
+                .text(format_model_selection_confirmation(&model, &config.id))
+                .reply_markup(InlineKeyboardMarkup::new(
+                    Vec::<Vec<InlineKeyboardButton>>::new(),
+                ))
+                .await?;
         }
     }
 
