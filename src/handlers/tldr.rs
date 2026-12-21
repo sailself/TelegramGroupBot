@@ -1,5 +1,7 @@
 //! `/tldr`: summarize recent chat messages, with an optional infographic.
 
+use std::fmt::Write as _;
+
 use anyhow::Result;
 use teloxide::prelude::*;
 use teloxide::types::{ChatAction, MessageId};
@@ -246,7 +248,7 @@ async fn run_tldr(bot: Bot, state: AppState, job: TldrJob, model: ChosenAgentMod
     let _chat_action =
         start_chat_action_heartbeat(bot.clone(), chat_id, ChatAction::Typing);
 
-    let clock = WallClock::start().for_gemini_pipeline(id == "gemini", true);
+    let clock = WallClock::start();
     let final_model = clock.run(ResolvedTextModel::prepare(&id, &mut snapshot, None)).await?;
     let attempt = TldrAttempt {
         bot: &bot,
@@ -264,27 +266,27 @@ async fn run_tldr(bot: Bot, state: AppState, job: TldrJob, model: ChosenAgentMod
                 return Err(error);
             };
             announce_quota_stand_in(&bot, chat_id, status_message_id, "tldr", &stand_in, None).await;
-            let clock = WallClock::start()
-                .for_gemini_pipeline(matches!(stand_in.model, ResolvedTextModel::Gemini), true);
+            let clock = WallClock::start();
             attempt.summarize(&clock, &stand_in.model).await?
         }
     };
 
     let (summary_text, summary_model) = response;
     let (summary_body, digest) = digest::Digest::extract(&summary_text, chat_id, &messages);
-    let mut summary_text = format!("{}{summary_body}", digest.markdown());
-    if summary_text.trim().is_empty() {
+    let preface = if truncated_to_cap {
+        format!(
+            "（注：消息数量超过上限，本次仅总结最近 {} 条消息。）\n\n",
+            CONFIG.agents.tldr_max_messages
+        )
+    } else {
+        String::new()
+    };
+    let Some((mut summary_text, detail_range)) = digest.compose_summary(&preface, &summary_body) else {
         bot.edit_message_text(chat_id, status_message_id).text(TLDR_FAILURE_TEXT)
         .await?;
         complete_command_timer(&mut timer, "error", Some("empty_summary".to_string()));
         return Ok(());
-    }
-    if truncated_to_cap {
-        summary_text = format!(
-            "（注：消息数量超过上限，本次仅总结最近 {} 条消息。）\n\n{}",
-            CONFIG.agents.tldr_max_messages, summary_text
-        );
-    }
+    };
     let mut infographic_url = None;
     if CONFIG.agents.enable_tldr_infographic {
         let _ = bot
@@ -353,14 +355,20 @@ Use the same language as the summary text for any labels.\
     }
 
     let keyboard = digest.publish(chat_id, status_message_id, owner, &summary_text, &messages);
-    let followup = "回复这条消息并使用 `/q 你的问题`，可以继续追问。";
-    let final_message = if let Some(url) = telegraph_url {
-        ResponseContent::new(format!("Chat summary with infographic: [View it here](<{url}>)\n\n{followup}")).with_model(&summary_model)
-    } else if let Some(url) = infographic_url {
-        ResponseContent::new(format!("{summary_text}\n\nInfographic: [View it here](<{url}>)\n\n{followup}")).with_model(&summary_model)
-    } else {
-        ResponseContent::new(format!("{summary_text}\n\n{followup}")).with_model(&summary_model)
-    };
+    if let Some(url) = telegraph_url.as_deref().or(infographic_url.as_deref()) {
+        let _ = write!(summary_text, "\n\nInfographic: [View it here](<{url}>)");
+    }
+    summary_text.push_str("\n\n回复这条消息并使用 `/q 你的问题`，可以继续追问。");
+    let mut final_message = ResponseContent::new(summary_text)
+        .with_digest_folding(detail_range)
+        .with_model(&summary_model);
+    if let Some(url) = telegraph_url {
+        final_message = final_message.with_telegraph_fallback(
+            url,
+            "Chat summary with infographic:",
+            Some("回复这条消息并使用 <code>/q 你的问题</code>，可以继续追问。"),
+        );
+    }
 
     if CONFIG.agents.enable_tldr_infographic {
         let _ = bot

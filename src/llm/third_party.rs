@@ -70,9 +70,6 @@ struct ProviderRuntimeConfig {
     display_name: &'static str,
     base_url: String,
     api_key: String,
-    temperature: f32,
-    top_p: f32,
-    top_k: Option<i32>,
     request_timeout_secs: u64,
 }
 
@@ -346,9 +343,6 @@ fn provider_runtime_config(provider: ThirdPartyProvider) -> Result<ProviderRunti
             display_name: "OpenRouter",
             base_url: CONFIG.openrouter.base_url.clone(),
             api_key: CONFIG.openrouter.api_key.clone(),
-            temperature: CONFIG.openrouter.temperature,
-            top_p: CONFIG.openrouter.top_p,
-            top_k: CONFIG.openrouter.top_k,
             request_timeout_secs: CONFIG.openrouter.request_timeout_secs,
         },
         ThirdPartyProvider::Nvidia => ProviderRuntimeConfig {
@@ -356,9 +350,6 @@ fn provider_runtime_config(provider: ThirdPartyProvider) -> Result<ProviderRunti
             display_name: "NVIDIA",
             base_url: CONFIG.nvidia.base_url.clone(),
             api_key: CONFIG.nvidia.api_key.clone(),
-            temperature: CONFIG.nvidia.temperature,
-            top_p: CONFIG.nvidia.top_p,
-            top_k: None,
             request_timeout_secs: CONFIG.nvidia.request_timeout_secs,
         },
         ThirdPartyProvider::Ollama => ProviderRuntimeConfig {
@@ -366,9 +357,6 @@ fn provider_runtime_config(provider: ThirdPartyProvider) -> Result<ProviderRunti
             display_name: "Ollama",
             base_url: CONFIG.ollama.base_url.clone(),
             api_key: CONFIG.ollama.api_key.clone(),
-            temperature: CONFIG.ollama.temperature,
-            top_p: CONFIG.ollama.top_p,
-            top_k: None,
             request_timeout_secs: CONFIG.ollama.request_timeout_secs,
         },
         ThirdPartyProvider::OpenAI | ThirdPartyProvider::OpenAICodex => {
@@ -386,15 +374,6 @@ fn provider_runtime_config(provider: ThirdPartyProvider) -> Result<ProviderRunti
     }
 
     Ok(config)
-}
-
-/// Convert an f32 sampling parameter to JSON without f32->f64 widening noise
-/// (0.4f32 would otherwise serialize as 0.4000000059604645, which at least one
-/// OpenRouter upstream rejects with an opaque 400). Round-tripping through the
-/// shortest decimal representation keeps the wire value equal to the
-/// configured literal.
-fn sampling_param(value: f32) -> Value {
-    json!(value.to_string().parse::<f64>().unwrap_or(f64::from(value)))
 }
 
 fn build_request_details_for_runtime(
@@ -416,13 +395,7 @@ fn build_request_details_for_runtime(
     let mut payload = json!({
         "model": model_config.model,
         "messages": messages,
-        "temperature": sampling_param(runtime.temperature),
-        "top_p": sampling_param(runtime.top_p),
     });
-
-    if let Some(top_k) = runtime.top_k {
-        payload["top_k"] = json!(top_k);
-    }
 
     if let Some(tools) = tools {
         payload["tools"] = Value::Array(tools);
@@ -737,9 +710,6 @@ mod tests {
             display_name: "OpenRouter",
             base_url: base_url.to_string(),
             api_key: "test-openrouter".to_string(),
-            temperature: 0.7,
-            top_p: 0.95,
-            top_k: Some(40),
             request_timeout_secs: 5,
         }
     }
@@ -846,15 +816,12 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_request_details_keep_headers_and_top_k() {
+    fn openrouter_request_details_keep_headers_and_omit_sampling_params() {
         let runtime = ProviderRuntimeConfig {
             provider: ThirdPartyProvider::OpenRouter,
             display_name: "OpenRouter",
             base_url: "https://openrouter.ai/api/v1".to_string(),
             api_key: "test-openrouter".to_string(),
-            temperature: 0.7,
-            top_p: 0.95,
-            top_k: Some(40),
             request_timeout_secs: 75,
         };
         let details = build_request_details_for_runtime(
@@ -878,54 +845,19 @@ mod tests {
             .headers
             .iter()
             .any(|(name, value)| name == "X-Title" && value == OPENROUTER_TITLE));
-        assert_eq!(
-            details.payload.get("top_k").and_then(|v| v.as_i64()),
-            Some(40)
-        );
+        for key in ["temperature", "top_p", "top_k"] {
+            assert!(details.payload.get(key).is_none(), "{key}");
+        }
         assert_eq!(details.request_timeout_secs, 75);
     }
 
     #[test]
-    fn request_details_serialize_f32_sampling_params_without_float_noise() {
-        // 0.4f32 widened to f64 becomes 0.4000000059604645; at least one
-        // OpenRouter upstream (stealth/ox-alpha) rejects such values with an
-        // opaque 400, so the wire value must match the configured literal.
-        let runtime = ProviderRuntimeConfig {
-            provider: ThirdPartyProvider::OpenRouter,
-            display_name: "OpenRouter",
-            base_url: "https://openrouter.ai/api/v1".to_string(),
-            api_key: "test-openrouter".to_string(),
-            temperature: 0.4,
-            top_p: 0.95,
-            top_k: Some(40),
-            request_timeout_secs: 60,
-        };
-        let details = build_request_details_for_runtime(
-            &model(
-                ThirdPartyProvider::OpenRouter,
-                "Ox Alpha",
-                "stealth/ox-alpha",
-            ),
-            &runtime,
-            vec![json!({ "role": "user", "content": "hello" })],
-            None,
-            None,
-        );
-
-        assert_eq!(details.payload["temperature"].to_string(), "0.4");
-        assert_eq!(details.payload["top_p"].to_string(), "0.95");
-    }
-
-    #[test]
-    fn nvidia_request_details_omit_top_k_and_openrouter_headers() {
+    fn nvidia_request_details_omit_sampling_params_and_openrouter_headers() {
         let runtime = ProviderRuntimeConfig {
             provider: ThirdPartyProvider::Nvidia,
             display_name: "NVIDIA",
             base_url: "https://integrate.api.nvidia.com/v1".to_string(),
             api_key: "test-nvidia".to_string(),
-            temperature: 0.4,
-            top_p: 0.8,
-            top_k: None,
             request_timeout_secs: 120,
         };
         let details = build_request_details_for_runtime(
@@ -948,7 +880,9 @@ mod tests {
             .headers
             .iter()
             .any(|(name, _)| name == "HTTP-Referer" || name == "X-Title"));
-        assert!(details.payload.get("top_k").is_none());
+        for key in ["temperature", "top_p", "top_k"] {
+            assert!(details.payload.get(key).is_none(), "{key}");
+        }
         assert_eq!(details.request_timeout_secs, 120);
     }
 
@@ -1024,9 +958,6 @@ mod tests {
             display_name: "Ollama",
             base_url: "https://ollama.com/v1".to_string(),
             api_key: "test-ollama".to_string(),
-            temperature: 0.3,
-            top_p: 0.7,
-            top_k: None,
             request_timeout_secs: 90,
         };
         let details = build_request_details_for_runtime(
@@ -1052,7 +983,9 @@ mod tests {
             .headers
             .iter()
             .any(|(name, _)| name == "HTTP-Referer" || name == "X-Title"));
-        assert!(details.payload.get("top_k").is_none());
+        for key in ["temperature", "top_p", "top_k"] {
+            assert!(details.payload.get(key).is_none(), "{key}");
+        }
         assert_eq!(
             details
                 .payload

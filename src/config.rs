@@ -136,7 +136,7 @@ pub struct DbConfig {
     pub write_flush_ms: u64,
 }
 
-/// Gemini model selection, sampling parameters, and per-call timeouts.
+/// Gemini model selection and per-call timeouts.
 #[derive(Debug, Clone)]
 pub struct GeminiConfig {
     pub enabled: bool,
@@ -147,57 +147,21 @@ pub struct GeminiConfig {
     pub image_model: String,
     pub music_model: String,
     pub video_model: String,
-    pub temperature: f32,
-    pub top_k: i32,
-    pub top_p: f32,
     pub max_output_tokens: i32,
     pub thinking_level: String,
     pub safety_settings: String,
     pub request_timeout_secs: u64,
-    pub argon_request_timeout_secs: u64,
-    pub argon_max_wall_clock_secs: u64,
     pub image_request_timeout_secs: u64,
     pub upload_fanout: usize,
 }
 
-/// Match the native Argon model and versioned variants, not similarly named families.
-pub(crate) fn is_gemini_argon_model(model: &str) -> bool {
-    const PREFIX: &str = "gemini-4-argon-";
-    let model = model.trim();
-    model.eq_ignore_ascii_case("gemini-4-argon")
-        || (model
-            .get(..PREFIX.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
-            && {
-                let suffix = &model[PREFIX.len()..];
-                !suffix.is_empty()
-                    && suffix
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            })
-}
-
-impl GeminiConfig {
-    pub(crate) fn request_timeout_secs_for(&self, model: &str) -> u64 {
-        if is_gemini_argon_model(model) {
-            self.argon_request_timeout_secs
-        } else {
-            self.request_timeout_secs
-        }
-    }
-}
-
 /// Shared shape for the OpenAI-compatible chat providers (OpenRouter,
-/// NVIDIA, Ollama). `top_k` is only ever populated for OpenRouter; NVIDIA and
-/// Ollama have no such knob and always load `None`.
+/// NVIDIA, Ollama).
 #[derive(Debug, Clone)]
 pub struct ProviderConfig {
     pub enabled: bool,
     pub api_key: String,
     pub base_url: String,
-    pub temperature: f32,
-    pub top_k: Option<i32>,
-    pub top_p: f32,
     pub request_timeout_secs: u64,
 }
 
@@ -751,24 +715,19 @@ fn load_gemini() -> GeminiConfig {
     GeminiConfig {
         enabled: env_bool("ENABLE_GEMINI", true),
         api_key: env_string("GEMINI_API_KEY", ""),
-        model: env_string("GEMINI_MODEL", "gemini-3.8-flash"),
-        lite_model: env_string("GEMINI_LITE_MODEL", "gemini-3.5-flash-lite"),
-        pro_model: env_string("GEMINI_PRO_MODEL", "gemini-4-argon"),
+        model: env_string("GEMINI_MODEL", "gemini-4-neon"),
+        lite_model: env_string("GEMINI_LITE_MODEL", "gemini-4-hydrogen"),
+        pro_model: env_string("GEMINI_PRO_MODEL", "gemini-4-carbon"),
         image_model: env_string("GEMINI_IMAGE_MODEL", "gemini-3-pro-image-preview"),
         music_model: env_string("GEMINI_MUSIC_MODEL", "lyria-3-pro-preview"),
         video_model: env_string("GEMINI_VIDEO_MODEL", "gemini-omni-1.2-flash"),
-        temperature: env_parsed("GEMINI_TEMPERATURE", 0.7_f32),
-        top_k: env_parsed("GEMINI_TOP_K", 40_i32),
-        top_p: env_parsed("GEMINI_TOP_P", 0.95_f32),
         max_output_tokens: env_positive("GEMINI_MAX_OUTPUT_TOKENS", 32768_i32),
         thinking_level: env_string("GEMINI_THINKING_LEVEL", "medium"),
         safety_settings: normalize_gemini_safety_settings(env_string(
             "GEMINI_SAFETY_SETTINGS",
             "permissive",
         )),
-        request_timeout_secs: env_timeout_secs("GEMINI_REQUEST_TIMEOUT_SECS", 90),
-        argon_request_timeout_secs: env_positive("GEMINI_ARGON_REQUEST_TIMEOUT_SECS", 1200_u64),
-        argon_max_wall_clock_secs: env_positive("GEMINI_ARGON_MAX_WALL_CLOCK_SECS", 1800_u64),
+        request_timeout_secs: env_positive("GEMINI_REQUEST_TIMEOUT_SECS", 180_u64),
         image_request_timeout_secs: env_timeout_secs("GEMINI_IMAGE_REQUEST_TIMEOUT_SECS", 300),
         upload_fanout: env_parsed("GEMINI_UPLOAD_FANOUT", 3_usize).max(1),
     }
@@ -778,7 +737,6 @@ fn load_openai_compat_provider(
     prefix: &str,
     default_url: &str,
     allow_loopback: bool,
-    default_top_k: Option<i32>,
 ) -> Result<ProviderConfig> {
     let base_key = format!("{prefix}_BASE_URL");
     let raw_url = env_string(&base_key, default_url);
@@ -791,9 +749,6 @@ fn load_openai_compat_provider(
         enabled: env_bool(&format!("ENABLE_{prefix}"), true),
         api_key: env_string(&format!("{prefix}_API_KEY"), ""),
         base_url,
-        temperature: env_parsed(&format!("{prefix}_TEMPERATURE"), 0.7_f32),
-        top_k: default_top_k.map(|d| env_parsed(&format!("{prefix}_TOP_K"), d)),
-        top_p: env_parsed(&format!("{prefix}_TOP_P"), 0.95_f32),
         request_timeout_secs: env_timeout_secs(&format!("{prefix}_REQUEST_TIMEOUT_SECS"), 60),
     })
 }
@@ -1049,19 +1004,11 @@ impl Config {
         let access = load_access();
         let db = load_db();
         let gemini = load_gemini();
-        let openrouter = load_openai_compat_provider(
-            "OPENROUTER",
-            "https://openrouter.ai/api/v1",
-            false,
-            Some(40),
-        )?;
-        let nvidia = load_openai_compat_provider(
-            "NVIDIA",
-            "https://integrate.api.nvidia.com/v1",
-            false,
-            None,
-        )?;
-        let ollama = load_openai_compat_provider("OLLAMA", "https://ollama.com/v1", true, None)?;
+        let openrouter =
+            load_openai_compat_provider("OPENROUTER", "https://openrouter.ai/api/v1", false)?;
+        let nvidia =
+            load_openai_compat_provider("NVIDIA", "https://integrate.api.nvidia.com/v1", false)?;
+        let ollama = load_openai_compat_provider("OLLAMA", "https://ollama.com/v1", true)?;
         let openai = load_openai()?;
         let codex = load_codex()?;
         let img2 = load_img2()?;
@@ -1213,55 +1160,24 @@ mod tests {
     }
 
     #[test]
-    fn argon_family_requires_a_model_boundary() {
-        for model in [
-            "gemini-4-argon",
-            " GEMINI-4-ARGON ",
-            "gemini-4-argon-001",
-            "gemini-4-argon-preview-10-22",
-        ] {
-            assert!(is_gemini_argon_model(model), "{model}");
-        }
-        for model in [
-            "gemini-4-argonite",
-            "gemini-4",
-            "gemini-3.8-flash",
-            "gemini-4-argon-",
-            "other/gemini-4-argon",
-            "gemini-4-argon/image",
-        ] {
-            assert!(!is_gemini_argon_model(model), "{model}");
-        }
-    }
-
-    #[test]
-    fn gemini_argon_limits_validate_and_preserve_smaller_explicit_values() {
+    fn gemini_limits_validate_and_preserve_explicit_values() {
         let _lock = lock_env_and_force_config();
         for invalid in ["0", "-1", "invalid", "18446744073709551616"] {
             let _env = [
                 set_env_var_for_test("GEMINI_MAX_OUTPUT_TOKENS", invalid),
-                set_env_var_for_test("GEMINI_ARGON_REQUEST_TIMEOUT_SECS", invalid),
-                set_env_var_for_test("GEMINI_ARGON_MAX_WALL_CLOCK_SECS", invalid),
-                set_env_var_for_test("GEMINI_REQUEST_TIMEOUT_SECS", "90"),
+                set_env_var_for_test("GEMINI_REQUEST_TIMEOUT_SECS", invalid),
             ];
             let config = load_gemini();
             assert_eq!(config.max_output_tokens, 32768);
-            assert_eq!(config.argon_max_wall_clock_secs, 1800);
-            assert_eq!(
-                config.request_timeout_secs_for(" GEMINI-4-ARGON-001 "),
-                1200
-            );
-            assert_eq!(config.request_timeout_secs_for("gemini-3.8-flash"), 90);
+            assert_eq!(config.request_timeout_secs, 180);
         }
         let _env = [
-            set_env_var_for_test("GEMINI_MAX_OUTPUT_TOKENS", "8000"),
-            set_env_var_for_test("GEMINI_ARGON_REQUEST_TIMEOUT_SECS", "60"),
-            set_env_var_for_test("GEMINI_ARGON_MAX_WALL_CLOCK_SECS", "120"),
+            set_env_var_for_test("GEMINI_MAX_OUTPUT_TOKENS", "65536"),
+            set_env_var_for_test("GEMINI_REQUEST_TIMEOUT_SECS", "240"),
         ];
         let config = load_gemini();
-        assert_eq!(config.max_output_tokens, 8000);
-        assert_eq!(config.argon_request_timeout_secs, 60);
-        assert_eq!(config.argon_max_wall_clock_secs, 120);
+        assert_eq!(config.max_output_tokens, 65536);
+        assert_eq!(config.request_timeout_secs, 240);
     }
 
     // Environment variables are process-wide; hold this lock for the whole
@@ -1308,15 +1224,15 @@ mod tests {
     #[test]
     fn env_parsed_warns_once_and_returns_default_on_unparsable_value() {
         let _lock = lock_env_and_force_config();
-        let _env = set_env_var_for_test("GEMINI_TEMPERATURE", "warm");
+        let _env = set_env_var_for_test("GEMINI_REQUEST_TIMEOUT_SECS", "slow");
         let events = crate::utils::log_capture::capture_json_events(|| {
-            assert_eq!(env_parsed("GEMINI_TEMPERATURE", 0.7_f32), 0.7);
+            assert_eq!(env_parsed("GEMINI_REQUEST_TIMEOUT_SECS", 180_u64), 180);
         });
 
         assert_eq!(events.len(), 1, "{events:?}");
         let fields = &events[0]["fields"];
-        assert_eq!(fields["env"], "GEMINI_TEMPERATURE");
-        assert_eq!(fields["value"], "warm");
+        assert_eq!(fields["env"], "GEMINI_REQUEST_TIMEOUT_SECS");
+        assert_eq!(fields["value"], "slow");
     }
 
     #[test]

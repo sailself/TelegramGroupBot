@@ -1,19 +1,75 @@
 use std::fmt::Write as _;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Tag};
 use teloxide::types::InputRichMessage;
 
 use crate::utils::text::push_escaped_html;
 
-use super::ResponseContent;
+use super::{sections, ResponseContent};
 
 const MAX_TEXT_BYTES: usize = 32_768;
 const MAX_BLOCKS: usize = 500;
 const MAX_DEPTH: usize = 16;
 const MAX_COLUMNS: usize = 20;
 
-pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<InputRichMessage> {
-    let mut html = String::new();
+pub(super) struct RenderedRich {
+    pub(super) message: InputRichMessage,
+    pub(super) folded: bool,
+}
+
+enum FoldRender {
+    Ready(InputRichMessage),
+    RetryUnfolded,
+    Unsupported,
+}
+
+pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<RenderedRich> {
+    let folds = sections::folds(&response.markdown, response.folding);
+    if folds.is_empty() {
+        return render_unfolded(response, overflowing).map(|message| RenderedRich {
+            message,
+            folded: false,
+        });
+    }
+    match render_with_folds(response, overflowing, folds) {
+        FoldRender::Ready(message) => Some(RenderedRich {
+            message,
+            folded: true,
+        }),
+        FoldRender::RetryUnfolded => {
+            render_unfolded(response, overflowing).map(|message| RenderedRich {
+                message,
+                folded: false,
+            })
+        }
+        FoldRender::Unsupported => None,
+    }
+}
+
+pub(super) fn render_unfolded(
+    response: &ResponseContent,
+    overflowing: bool,
+) -> Option<InputRichMessage> {
+    match render_with_folds(response, overflowing, Vec::new()) {
+        FoldRender::Ready(message) => Some(message),
+        FoldRender::RetryUnfolded | FoldRender::Unsupported => None,
+    }
+}
+
+fn render_with_folds(
+    response: &ResponseContent,
+    overflowing: bool,
+    folds: Vec<sections::Fold>,
+) -> FoldRender {
+    let has_folds = !folds.is_empty();
+    let initial_capacity = response
+        .markdown
+        .len()
+        .saturating_add(response.markdown.len() / 4)
+        .saturating_add(response.notice.as_deref().map_or(0, str::len))
+        .saturating_add(response.model_label.as_deref().map_or(0, |l| l.len() + 24))
+        .min(MAX_TEXT_BYTES * 2);
+    let mut html = String::with_capacity(initial_capacity);
     let mut bytes = 0;
     let mut blocks = 0;
     let mut depth = 0;
@@ -23,6 +79,9 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
     let mut in_quote = false;
     let mut code = None;
     let mut formula_depth = 0;
+    let mut folds = folds.into_iter().peekable();
+    let mut fold_end = None;
+    let mut in_summary = false;
     if let Some(notice) = &response.notice {
         bytes += notice.len();
         blocks += 1;
@@ -30,9 +89,7 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
         push_escaped_lines(&mut html, notice);
         html.push_str("</p>");
     }
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for (event, range) in Parser::new_ext(&response.markdown, options).into_offset_iter() {
+    for (event, range) in sections::markdown_events(&response.markdown) {
         if formula_depth > 0 {
             match event {
                 Event::Start(_) => formula_depth += 1,
@@ -40,6 +97,12 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                 _ => {}
             }
             continue;
+        }
+        // End events carry their parent's range. Wait for the next top-level
+        // block so the details wrapper closes after every child tag.
+        if depth == 0 && fold_end.is_some_and(|end| range.start >= end) {
+            html.push_str("</details>");
+            fold_end = None;
         }
         match event {
             Event::Start(tag) => {
@@ -57,7 +120,10 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                         | Tag::Heading(..)
                 ));
                 if depth > MAX_DEPTH || blocks > MAX_BLOCKS {
-                    return None;
+                    return FoldRender::Unsupported;
+                }
+                if fold_end.is_some() && depth + 1 > MAX_DEPTH {
+                    return FoldRender::RetryUnfolded;
                 }
                 if in_quote
                     && matches!(
@@ -70,7 +136,7 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                     )
                 {
                     // A RichBlockBlockQuotation accepts inline text only.
-                    return None;
+                    return FoldRender::Unsupported;
                 }
                 let opening = match tag {
                     Tag::Paragraph if in_quote => "",
@@ -87,9 +153,23 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                         }
                         "<p>"
                     }
+                    Tag::Heading(..)
+                        if depth == 1 && folds.peek().is_some_and(|fold| fold.heading == range) =>
+                    {
+                        if fold_end.is_some() {
+                            return FoldRender::RetryUnfolded;
+                        }
+                        let Some(fold) = folds.next() else {
+                            return FoldRender::RetryUnfolded;
+                        };
+                        fold_end = Some(fold.end);
+                        in_summary = true;
+                        structured = true;
+                        "<details><summary>"
+                    }
                     Tag::Heading(level, ..) => {
                         structured = true;
-                        write!(html, "<{level}>").ok()?;
+                        let _ = write!(html, "<{level}>");
                         continue;
                     }
                     Tag::BlockQuote => {
@@ -115,7 +195,7 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                                         .bytes()
                                         .all(|c| c.is_ascii_alphanumeric() || b"+-#_".contains(&c))
                             }) {
-                                write!(html, " class=\"language-{lang}\"").ok()?;
+                                let _ = write!(html, " class=\"language-{lang}\"");
                             }
                             html.push('>');
                         }
@@ -123,7 +203,7 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                     }
                     Tag::List(Some(start)) => {
                         structured = true;
-                        write!(html, "<ol start=\"{start}\">").ok()?;
+                        let _ = write!(html, "<ol start=\"{start}\">");
                         continue;
                     }
                     Tag::List(None) => {
@@ -133,7 +213,7 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                     Tag::Item => "<li>",
                     Tag::Table(alignments) => {
                         if alignments.len() > MAX_COLUMNS {
-                            return None;
+                            return FoldRender::Unsupported;
                         }
                         structured = true;
                         table = Some((alignments, false, 0usize));
@@ -147,7 +227,9 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                         "<tr>"
                     }
                     Tag::TableCell => {
-                        let (alignments, heading, column) = table.as_mut()?;
+                        let Some((alignments, heading, column)) = table.as_mut() else {
+                            return FoldRender::Unsupported;
+                        };
                         let cell = if *heading { "th" } else { "td" };
                         let align = match alignments.get(*column) {
                             Some(Alignment::Left) => " align=\"left\"",
@@ -156,7 +238,7 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                             _ => "",
                         };
                         *column += 1;
-                        write!(html, "<{cell}{align}>").ok()?;
+                        let _ = write!(html, "<{cell}{align}>");
                         continue;
                     }
                     Tag::Emphasis => "<i>",
@@ -182,8 +264,9 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                 let closing = match tag {
                     Tag::Paragraph if in_quote => "<br><br>",
                     Tag::Paragraph => "</p>",
+                    Tag::Heading(..) if std::mem::take(&mut in_summary) => "</summary>",
                     Tag::Heading(level, ..) => {
-                        write!(html, "</{level}>").ok()?;
+                        let _ = write!(html, "</{level}>");
                         continue;
                     }
                     Tag::BlockQuote => {
@@ -194,7 +277,10 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                         "</blockquote>"
                     }
                     Tag::CodeBlock(_) => {
-                        if code.take()? {
+                        let Some(is_math) = code.take() else {
+                            return FoldRender::Unsupported;
+                        };
+                        if is_math {
                             "</tg-math-block>"
                         } else {
                             "</code></pre>"
@@ -209,7 +295,10 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                     }
                     Tag::TableHead | Tag::TableRow => "</tr>",
                     Tag::TableCell => {
-                        if table.as_ref()?.1 {
+                        let Some((_, is_heading, _)) = table.as_ref() else {
+                            return FoldRender::Unsupported;
+                        };
+                        if *is_heading {
                             "</th>"
                         } else {
                             "</td>"
@@ -270,13 +359,22 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
                 html.push(']');
             }
         }
-        if depth > MAX_DEPTH
-            || bytes > MAX_TEXT_BYTES
-            || blocks > MAX_BLOCKS
-            || html.len() > MAX_TEXT_BYTES * 2
-        {
-            return None;
+        if bytes > MAX_TEXT_BYTES || blocks > MAX_BLOCKS {
+            return FoldRender::Unsupported;
         }
+        if html.len() > MAX_TEXT_BYTES * 2 {
+            return if has_folds {
+                FoldRender::RetryUnfolded
+            } else {
+                FoldRender::Unsupported
+            };
+        }
+    }
+    if folds.peek().is_some() {
+        return FoldRender::RetryUnfolded;
+    }
+    if fold_end.is_some() {
+        html.push_str("</details>");
     }
     if let Some(label) = &response.model_label {
         bytes += 7 + label.len();
@@ -285,12 +383,17 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<In
         push_escaped_lines(&mut html, label);
         html.push_str("</footer>");
     }
-    (structured
-        && bytes > 0
-        && bytes <= MAX_TEXT_BYTES
-        && blocks <= MAX_BLOCKS
-        && html.len() <= MAX_TEXT_BYTES * 2)
-        .then(|| InputRichMessage::html(html).skip_entity_detection(true))
+    if !structured || bytes == 0 || bytes > MAX_TEXT_BYTES || blocks > MAX_BLOCKS {
+        return FoldRender::Unsupported;
+    }
+    if html.len() > MAX_TEXT_BYTES * 2 {
+        return if has_folds {
+            FoldRender::RetryUnfolded
+        } else {
+            FoldRender::Unsupported
+        };
+    }
+    FoldRender::Ready(InputRichMessage::html(html).skip_entity_detection(true))
 }
 
 fn push_escaped_lines(html: &mut String, text: &str) {
@@ -429,7 +532,7 @@ mod tests {
         )
         .with_model("model_*<&")
         .with_notice(Some("Notice <&".into()));
-        let request = render(&response, false).unwrap();
+        let request = render(&response, false).unwrap().message;
         let html = request.html.unwrap();
         for text in [
             "<h1>Overview</h1>",
@@ -461,9 +564,103 @@ mod tests {
     }
 
     #[test]
+    fn factcheck_keeps_verdict_and_summary_above_folded_evidence() {
+        let answer = ResponseContent::new(
+            "# 核查结论：部分属实，但具有误导性\n\n\
+             两项说法可以分别验证。\n\n\
+             ## 一、逐项核查\n\n\
+             | 说法 | 结论 |\n|---|---|\n| 图片给出了统计数据 | 部分属实 |\n\n\
+             ## 二、图片中的数据准确吗？\n\n\
+             ### 数据来源\n\n\
+             | 证据 | 值 |\n|---|---:|\n| [原始报告](https://example.com/report) | $x^2$ |\n\n\
+             ## 三、**上下文** & [参考资料](https://example.com/source) <i>\n\n\
+             - 第一项证据\n- 第二项证据\n",
+        )
+        .with_notice(Some("补充 <&".into()))
+        .with_model("模型 <&")
+        .with_factcheck_folding();
+        let rendered = render(&answer, false).unwrap();
+        assert!(rendered.folded);
+        let html = rendered.message.html.unwrap();
+        let (visible, details) = html.split_once("<details>").unwrap();
+        assert!(
+            visible.starts_with("<p>补充 &lt;&amp;</p><h1>核查结论：部分属实，但具有误导性</h1>")
+        );
+        assert!(visible.contains("<p>两项说法可以分别验证。</p><h2>一、逐项核查</h2>"));
+        assert!(visible.contains("<table bordered>"));
+        assert!(details.starts_with("<summary>二、图片中的数据准确吗？</summary><h3>数据来源</h3>"));
+        assert!(details.contains("<a href=\"https://example.com/report\">原始报告</a>"));
+        assert!(details.contains("<tg-math>x^2</tg-math>"));
+        assert!(details.contains(concat!(
+            "</table></details><details><summary>三、<b>上下文</b> &amp; ",
+            "<a href=\"https://example.com/source\">参考资料</a> &lt;i&gt;</summary>",
+        )));
+        assert!(details.ends_with("</li></ul></details><footer>Model: 模型 &lt;&amp;</footer>"));
+    }
+
+    #[test]
+    fn digest_keeps_preface_and_followup_outside_the_detailed_sections() {
+        let preface = "### 主要话题\n\n- 发布进度 [↗](https://t.me/example/42)\n\n\
+                       ### 已做决定\n\n- 分阶段发布\n\n\
+                       ### 待解问题\n\n- 下次更新的时间\n\n";
+        let details = "## 一、群聊主要内容汇总\n\n\
+                       ### 发布状态\n\n\
+                       ```text\n## 代码中的标题标记\n```\n\n\
+                       ## 二、后续安排\n\n\
+                       $$x^2$$\n\n";
+        let answer = ResponseContent::new(format!("{preface}{details}点击按钮查看来源。"))
+            .with_digest_folding(preface.len()..preface.len() + details.len());
+        let rendered = render(&answer, false).unwrap();
+        assert!(rendered.folded);
+        let html = rendered.message.html.unwrap();
+        let (visible, details) = html.split_once("<details>").unwrap();
+        assert!(visible.contains("<h3>主要话题</h3>"));
+        assert!(visible.contains("<a href=\"https://t.me/example/42\">↗</a>"));
+        assert!(visible.contains("<h3>已做决定</h3>"));
+        assert!(visible.contains("<h3>待解问题</h3>"));
+        assert!(details.starts_with("<summary>一、群聊主要内容汇总</summary><h3>发布状态</h3>"));
+        assert!(details.contains("## 代码中的标题标记\n</code></pre></details>"));
+        assert!(details.ends_with(
+            "<details><summary>二、后续安排</summary><tg-math-block>x^2</tg-math-block></details><p>点击按钮查看来源。</p>"
+        ));
+    }
+
+    #[test]
+    fn folding_at_the_depth_limit_keeps_unfolded_rich_blocks() {
+        let preface = "### 主要话题\n\n- 发布进度\n\n";
+        let mut markdown = format!("{preface}## 详细内容\n\n");
+        for level in 0..MAX_DEPTH / 2 {
+            writeln!(markdown, "{}- Level {}", "  ".repeat(level), level + 1).unwrap();
+        }
+        let end = markdown.len();
+        let answer = ResponseContent::new(markdown).with_digest_folding(preface.len()..end);
+        let rendered = render(&answer, false).unwrap();
+        assert!(!rendered.folded);
+        let html = rendered.message.html.unwrap();
+        assert_eq!(html, render_unfolded(&answer, false).unwrap().html.unwrap());
+        assert!(html.contains("<h2>详细内容</h2>"));
+        assert_eq!(html.matches("<ul>").count(), 1 + MAX_DEPTH / 2);
+    }
+
+    #[test]
+    fn fold_independent_failure_returns_unsupported_without_retrying() {
+        let preface = "### 主要话题\n\n- 发布进度\n\n";
+        let body = "## 详细内容\n\n> - nested list item";
+        let answer = ResponseContent::new(format!("{preface}{body}"))
+            .with_digest_folding(preface.len()..preface.len() + body.len());
+        let folds = sections::folds(&answer.markdown, answer.folding);
+        assert!(!folds.is_empty());
+        assert!(matches!(
+            render_with_folds(&answer, false, folds),
+            FoldRender::Unsupported
+        ));
+        assert!(render(&answer, false).is_none());
+    }
+
+    #[test]
     fn display_math_keeps_enclosing_list_end_and_following_paragraph() {
         let answer = ResponseContent::new("- First paragraph\n\n  $$x^2$$\n\nOutside");
-        let html = render(&answer, false).unwrap().html.unwrap();
+        let html = render(&answer, false).unwrap().message.html.unwrap();
         assert!(
             html.contains("<tg-math-block>x^2</tg-math-block></li></ul><p>Outside</p>"),
             "{html}"
@@ -479,7 +676,7 @@ mod tests {
 
 $x^2$ and `$y^2$`.",
         );
-        let html = render(&answer, false).unwrap().html.unwrap();
+        let html = render(&answer, false).unwrap().message.html.unwrap();
         assert_eq!(html.matches("<tg-math>").count(), 1, "{html}");
         assert!(html.contains("<tg-math>x^2</tg-math>"));
         assert!(html.contains("$ordinary prose$"));

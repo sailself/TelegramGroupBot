@@ -18,6 +18,7 @@ use crate::utils::text::{push_escaped_html, truncate_to_chars};
 
 pub(crate) mod interactive;
 mod rich;
+mod sections;
 
 /// Edit a message, retrying only transient Telegram failures. Permanent
 /// rejections (bad markup, unmodified text) surface immediately so callers
@@ -47,11 +48,29 @@ async fn edit_text_with_retry(
     accept_unchanged(result)
 }
 
+/// Only the requesting command knows which parts of a report are optional.
+/// Digest offsets refer to the original UTF-8 Markdown, excluding its index
+/// and any trailing navigation hint or infographic link.
+#[derive(Clone, Copy)]
+enum Folding {
+    None,
+    Factcheck,
+    Digest { start: usize, end: usize },
+}
+
+struct TelegraphFallback {
+    url: String,
+    lead: &'static str,
+    followup_html: Option<&'static str>,
+}
+
 /// Original content, formatted only at the destination.
 pub struct ResponseContent {
     pub markdown: String,
     pub model_label: Option<String>,
     notice: Option<String>,
+    folding: Folding,
+    telegraph_fallback: Option<TelegraphFallback>,
 }
 impl ResponseContent {
     pub fn new(markdown: impl Into<String>) -> Self {
@@ -59,6 +78,8 @@ impl ResponseContent {
             markdown: markdown.into(),
             model_label: None,
             notice: None,
+            folding: Folding::None,
+            telegraph_fallback: None,
         }
     }
     pub fn with_model(mut self, label: impl Into<String>) -> Self {
@@ -69,6 +90,56 @@ impl ResponseContent {
         self.notice = notice;
         self
     }
+    /// Reuse an already-published Telegraph page if Telegram cannot show the report.
+    pub(crate) fn with_telegraph_fallback(
+        mut self,
+        url: impl Into<String>,
+        lead: &'static str,
+        followup_html: Option<&'static str>,
+    ) -> Self {
+        self.telegraph_fallback = Some(TelegraphFallback {
+            url: url.into(),
+            lead,
+            followup_html,
+        });
+        self
+    }
+
+    pub(crate) fn with_factcheck_folding(mut self) -> Self {
+        self.folding = Folding::Factcheck;
+        self
+    }
+
+    pub(crate) fn with_digest_folding(mut self, detail_range: std::ops::Range<usize>) -> Self {
+        if self
+            .markdown
+            .get(detail_range.clone())
+            .is_some_and(|body| !body.trim().is_empty())
+        {
+            self.folding = Folding::Digest {
+                start: detail_range.start,
+                end: detail_range.end,
+            };
+        }
+        self
+    }
+
+    /// Try the original rich document after a rejected details block, before
+    /// downgrading to regular messages. Render it lazily only if needed.
+    fn rich_variants(
+        &self,
+        overflow: bool,
+    ) -> impl Iterator<Item = teloxide::types::InputRichMessage> + '_ {
+        let first = rich::render(self, overflow);
+        let folded = first.as_ref().is_some_and(|rendered| rendered.folded);
+        first.map(|rendered| rendered.message).into_iter().chain(
+            folded
+                .then_some(self)
+                .into_iter()
+                .filter_map(move |response| rich::render_unfolded(response, overflow)),
+        )
+    }
+
     fn plain_text(&self, include_link_destinations: bool) -> String {
         let rendered = markdown_to_plain_text(&self.markdown, include_link_destinations);
         let extra = self.notice.as_ref().map_or(0, |n| n.len() + 2)
@@ -151,7 +222,7 @@ pub(crate) async fn send_response_with_keyboard(
 ) -> Result<()> {
     let max_chars = CONFIG.telegram.max_length;
     let overflow = needs_overflow_delivery(&response.plain_text(false), max_chars);
-    if let Some(rich) = rich::render(response, overflow) {
+    for rich in response.rich_variants(overflow) {
         let result = retry_telegram("edit_message_text", || {
             let request = bot
                 .edit_message_text(chat_id, message_id)
@@ -164,6 +235,10 @@ pub(crate) async fn send_response_with_keyboard(
         .await;
         match result {
             Ok(_) | Err(RequestError::Api(ApiError::MessageNotModified)) => return Ok(()),
+            Err(error) if rich_messages_unsupported(&error) => {
+                warn!("Rich messages are unavailable; falling back to legacy delivery: {error}");
+                break;
+            }
             // Rendering support varies with Bot API version. Legacy delivery
             // remains available after a rejected rich-message edit.
             Err(error) if rich_format_rejected(&error) => {
@@ -199,7 +274,7 @@ pub(crate) async fn send_new_response(
     let reply = ReplyParameters::new(reply_to).allow_sending_without_reply();
     let max_chars = CONFIG.telegram.max_length;
     let overflow = needs_overflow_delivery(&response.plain_text(false), max_chars);
-    if let Some(rich) = rich::render(response, overflow) {
+    for rich in response.rich_variants(overflow) {
         let result = retry_after_only("send_rich_message", || {
             let request = bot
                 .send_rich_message(chat_id, rich.clone())
@@ -212,6 +287,10 @@ pub(crate) async fn send_new_response(
         .await;
         match result {
             Ok(message) => return Ok(message.id),
+            Err(error) if rich_messages_unsupported(&error) => {
+                warn!("Rich messages are unavailable; falling back to legacy delivery: {error}");
+                break;
+            }
             Err(error) if rich_format_rejected(&error) => {
                 warn!("Rich response send was rejected: {error}");
             }
@@ -263,16 +342,23 @@ fn format_rejected(error: &RequestError) -> bool {
     )
 }
 
+pub(super) fn rich_messages_unsupported(error: &RequestError) -> bool {
+    matches!(error, RequestError::Api(ApiError::Unknown(description))
+    if matches!(
+        description.as_str(),
+        "Bad Request: rich messages are unavailable"
+            | "Bad Request: rich messages are not supported"
+            | "Method Not Found"
+    ))
+}
+
 fn rich_format_rejected(error: &RequestError) -> bool {
     format_rejected(error)
+        || rich_messages_unsupported(error)
         || matches!(error, RequestError::Api(ApiError::MessageTextIsEmpty))
         || matches!(error, RequestError::Api(ApiError::Unknown(description))
-            if matches!(description.as_str(),
-                "Bad Request: rich messages are unavailable" |
-                "Bad Request: rich messages are not supported" |
-                "Bad Request: rich message is too long" |
-                "Method Not Found"
-            ) || description.starts_with("Bad Request: can't parse rich message"))
+            if description == "Bad Request: rich message is too long"
+                || description.starts_with("Bad Request: can't parse rich message"))
 }
 
 fn accept_unchanged<T>(result: Result<T, RequestError>) -> Result<()> {
@@ -297,21 +383,32 @@ where
     EF: std::future::Future<Output = Result<T>>,
 {
     let try_publish = |publish: P, mut edit: E| async move {
-        if let Some(url) = publish(
-            response.markdown.clone(),
-            response.model_label.clone(),
-            response.notice.clone(),
-        )
-        .await
-        {
-            let mut link = String::with_capacity(url.len() + 72);
+        let page = match &response.telegraph_fallback {
+            Some(fallback) => Some((fallback.url.clone(), fallback.lead, fallback.followup_html)),
+            None => publish(
+                response.markdown.clone(),
+                response.model_label.clone(),
+                response.notice.clone(),
+            )
+            .await
+            .map(|url| (url, "I have too much to say.", None)),
+        };
+        if let Some((url, lead, followup_html)) = page {
+            let mut link = String::with_capacity(
+                url.len() + lead.len() + followup_html.map_or(0, |f| f.len() + 2) + 48,
+            );
             if let Some(notice) = &response.notice {
                 push_escaped_html(&mut link, notice);
                 link.push_str("\n\n");
             }
-            link.push_str("I have too much to say. <a href=\"");
+            link.push_str(lead);
+            link.push_str(" <a href=\"");
             push_escaped_html(&mut link, &url);
             link.push_str("\">View it here</a>");
+            if let Some(followup) = followup_html {
+                link.push_str("\n\n");
+                link.push_str(followup);
+            }
             match edit(link, Some(ParseMode::Html)).await {
                 Ok(value) => return Ok(value),
                 Err(error)
@@ -510,6 +607,177 @@ mod delivery_tests {
             &format!("/bot123:test/{method}"),
             response_with_status(status, body.to_vec()),
         )
+    }
+
+    const REPORT: &str = "# 核查结论：部分属实\n\n简介\n\n## 一、逐项核查\n\n| 项目 | 判定 |\n|---|---|\n| A | 属实 |\n\n## 二、图片中的数据准确吗？\n\n| 年份 | 数据 |\n|---|---|\n| 2019 | 32,033 |\n\n[来源](https://example.org/stats)\n\n## 三、统计口径\n\n解释\n\n## 四、对比\n\n分析\n\n## 五、参考资料\n\n原文";
+
+    #[test]
+    fn folding_is_opt_in_and_does_not_change_original_or_fallback_text() {
+        let full = ResponseContent::new(REPORT);
+        assert_eq!(full.rich_variants(false).count(), 1);
+        let report = ResponseContent::new(REPORT).with_factcheck_folding();
+        let html = report.rich_variants(false).next().unwrap().html.unwrap();
+        let (visible, details) = html.split_once("<details>").unwrap();
+        assert!(visible.contains("核查结论") && visible.contains("逐项核查"));
+        assert!(visible.contains("<table") && visible.contains("属实"));
+        assert_eq!(html.matches("<details>").count(), 4);
+        assert_eq!(html.matches("</details>").count(), 4);
+        assert!(details.starts_with("<summary>二、图片中的数据准确吗？</summary>"));
+        assert!(details.contains("<table") && details.contains("32,033"));
+        assert!(details.contains("https://example.org/stats"));
+        assert_eq!(report.markdown, REPORT);
+        assert_eq!(report.plain_text(true), full.plain_text(true));
+        assert_eq!(report.html(), full.html());
+    }
+
+    #[tokio::test]
+    async fn rejected_fold_preserves_original_rich_tables_and_buttons() {
+        use teloxide::types::InlineKeyboardButton;
+        let server = TestServer::new(vec![
+            telegram("EditMessageText",400,br#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse rich message: invalid details block"}"#)
+                .with_body_fragment("<details><summary>二、图片中的数据准确吗？</summary>".as_bytes())
+                .with_body_fragment(b"report:check"),
+            telegram("EditMessageText",200,br#"{"ok":true,"result":{"message_id":11,"date":100,"chat":{"id":-23,"type":"group","title":"Group"},"text":"Sent"}}"#)
+                .with_body_fragment("<h2>二、图片中的数据准确吗？</h2>".as_bytes())
+                .with_body_fragment(b"<table")
+                .with_body_fragment(b"32,033")
+                .with_body_fragment(b"report:check"),
+        ]);
+        let bot = Bot::new("123:test").set_api_url(server.base_url());
+        let keyboard =
+            InlineKeyboardMarkup::new([[InlineKeyboardButton::callback("Check", "report:check")]]);
+        send_response_with_keyboard(
+            &bot,
+            ChatId(-23),
+            MessageId(11),
+            &ResponseContent::new(REPORT).with_factcheck_folding(),
+            "Fact Check",
+            Some(&keyboard),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn existing_infographic_is_reused_for_overflow() {
+        let content = ResponseContent::new("## 一、群聊主要内容汇总\n\n完整内容")
+            .with_telegraph_fallback(
+                "https://telegra.ph/existing",
+                "Chat summary with infographic:",
+                Some("回复这条消息并使用 <code>/q 你的问题</code>，可以继续追问。"),
+            );
+        deliver_response(
+            &content,
+            4000,
+            true,
+            |_, _, _| async { panic!("already published") },
+            |text, _| async move {
+                assert!(text.contains("Chat summary with infographic:"));
+                assert!(text.contains("https://telegra.ph/existing"));
+                assert!(
+                    text.contains("回复这条消息并使用 <code>/q 你的问题</code>，可以继续追问。")
+                );
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsupported_rich_edit_skips_unfolded_rich_retry_and_uses_legacy_delivery() {
+        const SHORT_REPORT: &str =
+            "# Verdict\n\n## 1. Summary\n\nBrief.\n\n## 2. Details\n\nProof.";
+        let server = TestServer::new(vec![
+            telegram(
+                "EditMessageText",
+                400,
+                br#"{"ok":false,"error_code":400,"description":"Bad Request: rich messages are unavailable"}"#,
+            )
+            .with_body_fragment(b"rich_message")
+            .with_body_fragment(b"<details><summary>2. Details</summary>"),
+            telegram(
+                "EditMessageText",
+                200,
+                br#"{"ok":true,"result":{"message_id":11,"date":100,"chat":{"id":-23,"type":"group","title":"Group"},"text":"Sent"}}"#,
+            )
+            .with_body_fragment(b"<b>Verdict</b>"),
+        ]);
+        let bot = Bot::new("123:test").set_api_url(server.base_url());
+        send_response_with_keyboard(
+            &bot,
+            ChatId(-23),
+            MessageId(11),
+            &ResponseContent::new(SHORT_REPORT).with_factcheck_folding(),
+            "Fact Check",
+            None,
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_fold_in_send_new_response_falls_back_to_unfolded_rich() {
+        let server = TestServer::new(vec![
+            telegram(
+                "SendRichMessage",
+                400,
+                br#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse rich message: invalid details block"}"#,
+            )
+            .with_body_fragment("<details><summary>二、图片中的数据准确吗？</summary>".as_bytes()),
+            telegram(
+                "SendRichMessage",
+                200,
+                br#"{"ok":true,"result":{"message_id":12,"date":100,"chat":{"id":-23,"type":"group","title":"Group"},"text":"Sent"}}"#,
+            )
+            .with_body_fragment("<h2>二、图片中的数据准确吗？</h2>".as_bytes())
+            .with_body_fragment(b"<table"),
+        ]);
+        let bot = Bot::new("123:test").set_api_url(server.base_url());
+        let id = send_new_response(
+            &bot,
+            ChatId(-23),
+            MessageId(8),
+            None,
+            &ResponseContent::new(REPORT).with_factcheck_folding(),
+            "Fact Check",
+        )
+        .await
+        .unwrap();
+        assert_eq!(id, MessageId(12));
+        server.join().unwrap();
+
+        const SHORT_REPORT: &str =
+            "# Verdict\n\n## 1. Summary\n\nBrief.\n\n## 2. Details\n\nProof.";
+        let unsupported = TestServer::new(vec![
+            telegram(
+                "SendRichMessage",
+                400,
+                br#"{"ok":false,"error_code":400,"description":"Method Not Found"}"#,
+            )
+            .with_body_fragment(b"<details><summary>2. Details</summary>"),
+            telegram(
+                "SendMessage",
+                200,
+                br#"{"ok":true,"result":{"message_id":13,"date":100,"chat":{"id":-23,"type":"group","title":"Group"},"text":"Sent"}}"#,
+            )
+            .with_body_fragment(b"<b>Verdict</b>"),
+        ]);
+        let bot = Bot::new("123:test").set_api_url(unsupported.base_url());
+        let id = send_new_response(
+            &bot,
+            ChatId(-23),
+            MessageId(8),
+            None,
+            &ResponseContent::new(SHORT_REPORT).with_factcheck_folding(),
+            "Fact Check",
+        )
+        .await
+        .unwrap();
+        assert_eq!(id, MessageId(13));
+        unsupported.join().unwrap();
     }
 
     #[tokio::test]
