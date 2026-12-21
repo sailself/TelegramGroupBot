@@ -12,19 +12,22 @@ use tracing::{debug, info, warn};
 use crate::config::{ThirdPartyModelConfig, ThirdPartyProvider, CONFIG};
 use crate::llm::audit::LlmAuditContext;
 use crate::llm::openai_codex;
+use crate::llm::transport::body::read_body_with_chunks;
+use crate::llm::transport::sse::content_type_is;
 use crate::llm::transport::{
-    call_with_retry, read_body_limited_or_partial, usage, BodyRead, LlmCall, ProviderError,
-    RetryPolicy,
+    call_with_retry, usage, BodyRead, LlmCall, ProviderError, RetryPolicy,
 };
 use crate::utils::http::{get_http_client, get_http_client_no_compression};
 use crate::utils::text::truncate_for_log;
 
 use super::codex_identity::CodexRequestIdentity;
 use super::payload::{
-    build_responses_payload, summarize_output_items, summarize_responses_payload,
+    build_responses_payload, responses_payload_tools, summarize_output_items,
+    summarize_responses_payload,
 };
 use super::sse::{
     parse_completed_interrupted_sse, parse_sse_responses_body, response_output_items_slice,
+    ResponsesPreview,
 };
 
 const RESPONSES_RETRY_POLICY: RetryPolicy = RetryPolicy::linear(3, Duration::from_millis(900));
@@ -271,7 +274,7 @@ pub(super) fn build_request_details(
                     format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
                 ),
             ],
-            false,
+            crate::llm::answer_preview::enabled(),
         ),
         ThirdPartyProvider::OpenAICodex => {
             if identity.is_none() {
@@ -446,6 +449,9 @@ where
         &call,
         &policy,
         |attempt| {
+            if streaming_sse {
+                crate::llm::answer_preview::reset();
+            }
             // Refresh first (when the previous attempt was rejected with 401),
             // then resolve the per-attempt headers so they see the new tokens.
             let refresh = if attempt.previous_unauthorized {
@@ -507,10 +513,22 @@ where
                 "{} response headers for model={}: [{}]",
                 display_name, model, header_summary
             );
-            let body_bytes =
-                match read_body_limited_or_partial(response, display_name, RESPONSES_MAX_BODY_BYTES)
-                    .await?
-                {
+            let streaming_sse = streaming_sse
+                && (is_codex || !content_type_is(response.headers(), "application/json"));
+            let mut preview = if streaming_sse {
+                let has_tools = responses_payload_tools(&details.payload)
+                    .is_some_and(|tools| !tools.is_empty());
+                ResponsesPreview::begin(has_tools)
+            } else {
+                None
+            };
+            let body_bytes = match read_body_with_chunks(
+                response, display_name, RESPONSES_MAX_BODY_BYTES, |chunk| {
+                    if let Some(preview) = &mut preview {
+                        preview.push(chunk);
+                    }
+                },
+            ).await? {
                     BodyRead::Complete(bytes) => bytes,
                     BodyRead::Interrupted { partial, error } => {
                         if streaming_sse {

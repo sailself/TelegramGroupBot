@@ -23,7 +23,7 @@ use crate::llm::text_model::{
 };
 use crate::state::{AppState, PendingEntryGuard};
 use crate::utils::progress::status_with_note;
-use crate::utils::telegram::{reply_with_retry, retry_telegram, send_message_with_retry};
+use crate::utils::telegram::{retry_telegram, send_message_with_retry};
 use crate::utils::timing::now_unix_seconds;
 
 pub const AGENT_MODEL_CALLBACK_PREFIX: &str = "agent_model:";
@@ -239,9 +239,10 @@ pub(crate) async fn run_with_agent_model_choice(
     }
 
     drop(heavy_permit);
-    let selection = reply_with_retry(
+    let selection = crate::handlers::picker::send(
         bot,
-        message.chat.id,
+        state,
+        message,
         &status_with_note(
             &format!(
                 "Please select which AI model to use for /{}:",
@@ -249,9 +250,8 @@ pub(crate) async fn run_with_agent_model_choice(
             ),
             request.status_note.as_deref(),
         ),
-        Some(message.id),
         None,
-        Some(agent_model_keyboard(&snapshot, &choices)),
+        agent_model_keyboard(&snapshot, &choices),
     )
     .await?;
     let original_user_id = message
@@ -319,6 +319,8 @@ pub async fn agent_model_callback(bot: Bot, state: AppState, query: CallbackQuer
 
 /// The picker timed out: run on the default model, or report why it cannot.
 async fn run_on_default_model(bot: Bot, state: AppState, pending: PendingAgentModelRequest) {
+    crate::handlers::picker::close(&bot, &state, pending.chat_id, pending.selection_message_id)
+        .await;
     let command = pending.request.command;
     let snapshot = ModelCatalogSnapshot::load();
     let result = match snapshot.resolve_default(pending.request.capabilities) {
@@ -346,6 +348,10 @@ async fn run_on_model(
     snapshot: ModelCatalogSnapshot,
     timed_out: bool,
 ) -> Result<()> {
+    if !timed_out {
+        crate::handlers::picker::close(&bot, &state, pending.chat_id, pending.selection_message_id)
+            .await;
+    }
     let PendingAgentModelRequest {
         chat_id,
         selection_message_id,

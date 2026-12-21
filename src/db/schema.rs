@@ -255,6 +255,8 @@ pub(super) async fn ensure_runtime_indexes(pool: &SqlitePool) -> Result<()> {
     );
     for statement in [
         pending_idx.as_str(),
+        "CREATE INDEX IF NOT EXISTS idx_messages_chat_user_msg \
+         ON messages(chat_id, user_id, message_id DESC) WHERE is_synthetic_record = 0",
         "CREATE INDEX IF NOT EXISTS idx_messages_chat_date_msg \
          ON messages(chat_id, date DESC, message_id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_llm_requests_invocation_tokens \
@@ -467,6 +469,8 @@ mod tests {
         use sqlx::Row;
         let db = init_test_db("replacement-indexes").await;
         for query in [
+            "SELECT * FROM messages WHERE chat_id = -1 AND message_id >= 100 AND text IS NOT NULL AND text NOT LIKE '/%' ORDER BY message_id DESC LIMIT 20",
+            "SELECT message_id,date FROM messages WHERE chat_id = -1 AND user_id = 3 AND message_id < 100 AND is_synthetic_record = 0 ORDER BY message_id DESC LIMIT 1",
             "SELECT * FROM messages WHERE chat_id = -1 ORDER BY date DESC LIMIT 20",
             "SELECT * FROM messages WHERE chat_id = -1 AND message_id < 100 ORDER BY message_id DESC LIMIT 5",
             "SELECT * FROM messages WHERE user_id = 1 ORDER BY date DESC, message_id DESC LIMIT 1",
@@ -476,6 +480,12 @@ mod tests {
             let detail = plan.iter().map(|row| row.get::<String,_>("detail")).collect::<Vec<_>>().join("; ");
             assert!(detail.contains("USING INDEX"), "{detail}");
             assert!(!detail.contains("TEMP B-TREE"), "{detail}");
+            if query.contains("is_synthetic_record = 0") {
+                assert!(detail.contains("idx_messages_chat_user_msg"), "{detail}");
+            }
+            if query.contains("message_id >=") {
+                assert!(detail.contains("message_id>"), "{detail}");
+            }
         }
         db.shutdown().await;
     }

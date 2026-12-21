@@ -132,6 +132,8 @@ fn snapshot_of(
 
 fn pending_q_request(original_user_id: i64, timestamp: i64) -> PendingQRequest {
     PendingQRequest {
+        message_thread_id: None,
+        is_private: false,
         user_id: original_user_id,
         query: "question".to_string(),
         reply_context: None,

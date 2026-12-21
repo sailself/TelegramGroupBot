@@ -334,24 +334,34 @@ pub async fn image_selection_callback(
             }
             (PendingImageCommand::Image, ImageGenerationModel::Gemini) => {
                 if let Some(message) = &query.message {
-                    bot.edit_message_text(message.chat().id, message.id())
-                        .text(format!(
+                    crate::handlers::picker::update(
+                        &bot,
+                        &state,
+                        message.chat().id,
+                        message.id(),
+                        format!(
                             "Choose a resolution for {} (default: {}).",
                             CONFIG.gemini.image_model, IMAGE_DEFAULT_RESOLUTION
-                        ))
-                        .reply_markup(build_resolution_keyboard(request_key))
-                        .await?;
+                        ),
+                        build_resolution_keyboard(request_key),
+                    )
+                    .await?;
                 }
             }
             (PendingImageCommand::Image, ImageGenerationModel::CodexGptImage2) => {
                 if let Some(message) = &query.message {
-                    bot.edit_message_text(message.chat().id, message.id())
-                        .text(format!(
+                    crate::handlers::picker::update(
+                        &bot,
+                        &state,
+                        message.chat().id,
+                        message.id(),
+                        format!(
                             "Choose a size for {}, or wait to let the model decide.",
                             crate::llm::codex_image::codex_image_display_model()
-                        ))
-                        .reply_markup(build_codex_size_keyboard(request_key))
-                        .await?;
+                        ),
+                        build_codex_size_keyboard(request_key),
+                    )
+                    .await?;
                 }
             }
         }
@@ -416,12 +426,10 @@ pub async fn image_selection_callback(
         }
 
         if let Some(message) = &query.message {
-            bot.edit_message_text(message.chat().id, message.id()).text(format!(
+            crate::handlers::picker::update(&bot,&state,message.chat().id,message.id(),format!(
                     "Resolution set to {}. Choose an aspect ratio, or Auto to let the model decide.",
                     value
-                ))
-            .reply_markup(build_aspect_ratio_keyboard(request_key))
-            .await?;
+                ),build_aspect_ratio_keyboard(request_key)).await?;
         }
         return Ok(());
     }

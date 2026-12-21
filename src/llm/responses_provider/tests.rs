@@ -5,7 +5,8 @@ use super::*;
 use crate::config::{ThirdPartyProvider, CONFIG};
 use crate::llm::media::{MediaFile, MediaKind};
 use crate::llm::runtime_models::CodexSelectedModelRecord;
-use crate::llm::transport::{read_body_limited_or_partial, BodyRead, ProviderError};
+use crate::llm::transport::body::read_body_limited_or_partial;
+use crate::llm::transport::{BodyRead, ProviderError};
 use base64::{engine::general_purpose, Engine as _};
 use payload::{
     build_responses_payload, build_responses_user_input,

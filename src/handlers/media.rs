@@ -34,6 +34,7 @@ static FILE_URL_CACHE: LazyLock<Mutex<TtlCache<String, String>>> = LazyLock::new
 
 #[derive(Debug, Default, Clone)]
 pub struct MediaCollection {
+    pub live_photo_failed: bool,
     pub files: Vec<MediaFile>,
     pub rich_attachments_skipped: usize,
 }
@@ -177,7 +178,7 @@ impl OrdinaryMediaBudget {
             mime_type_hint,
             display_name,
             kind_hint,
-            None,
+            (kind_hint == Some(MediaKind::Video)).then_some("video/mp4"),
             MEDIA_DOWNLOAD_MAX_BYTES,
         )
         .await
@@ -332,6 +333,27 @@ async fn collect_from_message(
         return;
     }
 
+    if let Some(live) = message.live_photo() {
+        if !ordinary.seen_file_ids.contains(&live.file_id) {
+            let before = collection.files.len();
+            ordinary
+                .add_file(
+                    bot,
+                    &live.file_id,
+                    collection,
+                    live.mime_type.as_ref().map(|mime| mime.essence_str()),
+                    None,
+                    Some(MediaKind::Video),
+                )
+                .await;
+            collection.live_photo_failed |= collection.files.len() == before;
+        }
+        // Don't add the same frame again from the cached album.
+        if let Some(photo) = message.photo().and_then(|sizes| sizes.last()) {
+            ordinary.seen_file_ids.insert(photo.file.id.clone());
+        }
+        return;
+    }
     if let Some(photo_sizes) = message.photo() {
         if let Some(photo) = photo_sizes.last() {
             ordinary
@@ -488,25 +510,35 @@ pub async fn collect_message_media(
         collect_from_message(bot, message, &mut collection, &mut ordinary).await;
     }
 
+    if collection.live_photo_failed {
+        return collection;
+    }
     if options.include_reply {
-        if let Some(reply) = message.reply_to_message() {
+        if let Some(reply) = message
+            .reply_to_message()
+            .filter(|reply| reply.chat.id == message.chat.id)
+        {
             if let Some(media) = &rich.reply {
-                if reply.chat.id == message.chat.id {
-                    rich_budget.collect(bot, media, &mut collection).await;
-                }
+                rich_budget.collect(bot, media, &mut collection).await;
             } else {
                 collect_from_message(bot, reply, &mut collection, &mut ordinary).await;
             }
         }
     }
 
+    if collection.live_photo_failed {
+        return collection;
+    }
     if options.include_media_group && !ordinary.is_full() {
         let mut group_ids = Vec::new();
         if let Some(media_group_id) = message.media_group_id() {
             group_ids.push(media_group_id.clone());
         }
         if options.include_reply {
-            if let Some(reply) = message.reply_to_message() {
+            if let Some(reply) = message
+                .reply_to_message()
+                .filter(|reply| reply.chat.id == message.chat.id)
+            {
                 if let Some(media_group_id) = reply.media_group_id() {
                     if !group_ids.iter().any(|id| id == media_group_id) {
                         group_ids.push(media_group_id.clone());
@@ -515,41 +547,49 @@ pub async fn collect_message_media(
             }
         }
 
-        let mut group_file_ids = Vec::new();
+        let mut files = Vec::new();
         for media_group_id in group_ids {
-            for item in state.media_group_items(&media_group_id) {
-                if ordinary.seen_file_ids.insert(item.file_id.clone()) {
-                    group_file_ids.push(item.file_id);
+            for item in state.album_inputs(message.chat.id, &media_group_id) {
+                let (id, kind, mime) = match item.motion {
+                    Some((id, mime)) => (id, MediaKind::Video, mime),
+                    None => (item.file_id, MediaKind::Image, None),
+                };
+                if ordinary.seen_file_ids.insert(id.clone()) {
+                    files.push((id, kind, mime));
                 }
             }
         }
-        let mut cursor = 0;
-        while !ordinary.is_full() && cursor < group_file_ids.len() {
-            let end = (cursor + ordinary.files_left).min(group_file_ids.len());
-            let mut downloads = stream::iter(group_file_ids[cursor..end].iter().cloned())
-                .map(|file_id| async move {
-                    let url = get_file_url(bot, &file_id).await.ok()?;
-                    download_telegram_media(
-                        &url,
-                        None,
-                        None,
-                        Some(MediaKind::Image),
-                        None,
-                        MEDIA_DOWNLOAD_MAX_BYTES,
-                    )
-                    .await
+        while !ordinary.is_full() && !files.is_empty() {
+            let take = ordinary.files_left.min(files.len());
+            let batch: Vec<_> = files.drain(..take).collect();
+            let mut downloads = stream::iter(batch)
+                .map(|(id, kind, mime)| async move {
+                    let file = match get_file_url(bot, &id).await {
+                        Ok(url) => {
+                            download_telegram_media(
+                                &url,
+                                mime.as_deref(),
+                                None,
+                                Some(kind),
+                                (kind == MediaKind::Video).then_some("video/mp4"),
+                                MEDIA_DOWNLOAD_MAX_BYTES,
+                            )
+                            .await
+                        }
+                        Err(_) => None,
+                    };
+                    (kind, file)
                 })
                 .buffered(RICH_FILE_URL_CONCURRENCY);
-            while let Some(file) = downloads.next().await {
+            while let Some((kind, file)) = downloads.next().await {
                 if let Some(file) = file {
-                    if ordinary.is_full() {
-                        break;
-                    }
                     ordinary.files_left -= 1;
                     collection.files.push(file);
+                } else if kind == MediaKind::Video {
+                    collection.live_photo_failed = true;
+                    return collection;
                 }
             }
-            cursor = end;
         }
     }
 
@@ -598,18 +638,29 @@ pub fn handle_media_group(state: &AppState, message: &Message) {
     let Some(media_group_id) = message.media_group_id() else {
         return;
     };
-    let (file, is_document) = if let Some(photo) = message.photo().and_then(|sizes| sizes.last()) {
-        (&photo.file, false)
+    let motion = message.live_photo().map(|live| {
+        (
+            live.file_id.clone(),
+            live.mime_type.as_ref().map(|m| m.essence_str().to_owned()),
+        )
+    });
+    let (file_id, is_document) = if let Some(photo) = message.photo().and_then(|sizes| sizes.last())
+    {
+        (photo.file.id.clone(), false)
+    } else if let Some((id, _)) = &motion {
+        (id.clone(), false)
     } else if let Some(document) = message.document().filter(|doc| is_vid2_image_document(doc)) {
-        (&document.file, true)
+        (document.file.id.clone(), true)
     } else {
         return;
     };
     state.store_media_group_item(
+        message.chat.id,
         media_group_id,
         MediaGroupItem {
             message_id: message.id,
-            file_id: file.id.clone(),
+            file_id,
+            motion,
             is_document,
         },
     );
@@ -656,6 +707,32 @@ mod tests {
             &format!("/file/botmedia-fixture/{file_id}"),
             response_with_content_length(bytes.len(), bytes.to_vec()),
         )
+    }
+
+    #[tokio::test]
+    async fn live_photo_downloads_motion_once_without_its_still() {
+        let server = TestServer::new(vec![
+            file_lookup("live-motion"),
+            download("live-motion", b"clip"),
+        ]);
+        let bot = Bot::new("media-fixture").set_api_url(server.base_url());
+        let message:Message=serde_json::from_value(json!({
+            "message_id":1,"date":1,"chat":{"id":1,"type":"private"},
+            "photo":[{"file_id":"still","file_unique_id":"still","width":8,"height":8}],
+            "live_photo":{"file_id":"live-motion","file_unique_id":"unique","duration":2,"width":8,"height":8}
+        })).unwrap();
+        let mut collection = MediaCollection::default();
+        let mut budget = OrdinaryMediaBudget {
+            files_left: 2,
+            seen_file_ids: HashSet::new(),
+        };
+        collect_from_message(&bot, &message, &mut collection, &mut budget).await;
+        assert!(!collection.live_photo_failed);
+        assert_eq!(collection.files.len(), 1);
+        assert_eq!(collection.files[0].kind, MediaKind::Video);
+        assert_eq!(collection.files[0].mime_type, "video/mp4");
+        assert!(budget.seen_file_ids.contains(&FileId("still".into())));
+        server.join().unwrap();
     }
 
     #[tokio::test]
@@ -718,7 +795,7 @@ mod tests {
             ]),
             ..RichUpdate::default()
         };
-        let message = serde_json::from_value(json!({
+        let message: Message = serde_json::from_value(json!({
             "message_id": 42, "date": 123, "chat": {"id": 41, "type": "private"},
             "text": "/q question",
             "reply_to_message": {
@@ -740,14 +817,17 @@ mod tests {
             "mixed-extra",
         ] {
             state.store_media_group_item(
+                message.chat.id,
                 &group_id,
                 MediaGroupItem {
+                    motion: None,
                     message_id: teloxide::types::MessageId(41),
                     file_id: FileId(id.into()),
                     is_document: false,
                 },
             );
         }
+        assert!(state.media_group_items(ChatId(-999), &group_id).is_empty());
         let server = TestServer::with_unordered_expectations(
             vec![
                 download("mixed-rich-one", b"first rich"),

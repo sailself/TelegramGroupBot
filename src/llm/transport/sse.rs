@@ -7,6 +7,55 @@ use std::fmt;
 #[cfg(test)]
 use serde_json::Value;
 
+pub(crate) fn content_type_is(headers: &reqwest::header::HeaderMap, expected: &str) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case(expected))
+}
+
+/// Frame complete events across arbitrary HTTP chunk boundaries. Buffer the
+/// raw event until its delimiter so a split UTF-8 code point is safe.
+#[derive(Default)]
+pub(crate) struct SseFrames {
+    event: Vec<u8>,
+    line_len: usize,
+    carriage_return_only: bool,
+}
+
+impl SseFrames {
+    /// Return false from the callback to stop framing previews for this turn.
+    pub(crate) fn push(&mut self, chunk: &[u8], mut on_payload: impl FnMut(&str) -> bool) {
+        for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+            self.event.extend_from_slice(part);
+            let line_ended = part.last() == Some(&b'\n');
+            let content = &part[..part.len() - usize::from(line_ended)];
+            if !content.is_empty() {
+                self.carriage_return_only = self.line_len == 0 && content == b"\r";
+                self.line_len += content.len();
+            }
+            if line_ended {
+                if self.line_len == 0 || self.carriage_return_only {
+                    let mut keep_framing = true;
+                    if let Ok(event) = std::str::from_utf8(&self.event) {
+                        let _ = for_each_sse_data_payload(event, |payload| {
+                            keep_framing = on_payload(payload);
+                            Ok(())
+                        });
+                    }
+                    self.event.clear();
+                    if !keep_framing {
+                        return;
+                    }
+                }
+                self.line_len = 0;
+                self.carriage_return_only = false;
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SseDecodeError {
     pub bytes: usize,
@@ -95,6 +144,20 @@ pub fn parse_sse_data_events(body: &str) -> Result<Vec<Value>, SseDecodeError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn frames_crlf_multiline_and_split_utf8_across_single_byte_chunks() {
+        let wire = "data: {\"delta\":\r\ndata: \"🦀\"}\r\n\r\ndata: [DONE]\n\n";
+        let mut frames = SseFrames::default();
+        let mut values = Vec::new();
+        for byte in wire.as_bytes() {
+            frames.push(std::slice::from_ref(byte), |payload| {
+                values.push(serde_json::from_str::<Value>(payload).unwrap());
+                true
+            });
+        }
+        assert_eq!(values, [json!({"delta": "🦀"})]);
+    }
 
     #[test]
     fn joins_multi_line_data_and_ignores_other_fields() {

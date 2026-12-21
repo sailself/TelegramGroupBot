@@ -31,6 +31,42 @@ static ACCESS_CONTROLLED_COMMANDS: LazyLock<Vec<String>> = LazyLock::new(|| {
         .collect()
 });
 
+/// Throttle panel creation separately from expensive model requests so
+/// opening a result does not prevent immediately using its actions.
+pub(crate) fn panel_open_limited(user: UserId) -> bool {
+    use crate::utils::ttl_cache::TtlCache;
+    static OPENED: LazyLock<Mutex<TtlCache<UserId, ()>>> =
+        LazyLock::new(|| Mutex::new(TtlCache::new(Duration::from_secs(2), 512)));
+    let mut recent = OPENED.lock();
+    if recent.get(&user).is_some() {
+        return true;
+    }
+    recent.insert(user, ());
+    false
+}
+
+pub(crate) fn is_rate_limited_peek(user_id: i64) -> bool {
+    let state = RATE_LIMITS.lock();
+    let window = Duration::from_secs(CONFIG.access.rate_limit_seconds);
+    state
+        .last_seen
+        .get(&user_id)
+        .is_some_and(|last| last.elapsed() < window)
+}
+
+pub(crate) fn record_rate_limit(user_id: i64) {
+    let mut state = RATE_LIMITS.lock();
+    let now = Instant::now();
+    let ttl = Duration::from_secs(CONFIG.access.rate_limit_seconds.saturating_mul(4).max(60));
+    if state.last_seen.len() >= 128 && now.duration_since(state.last_prune) >= ttl {
+        state
+            .last_seen
+            .retain(|_, last_seen| now.duration_since(*last_seen) <= ttl);
+        state.last_prune = now;
+    }
+    state.last_seen.insert(user_id, now);
+}
+
 pub fn is_rate_limited(user_id: i64) -> bool {
     let mut state = RATE_LIMITS.lock();
     let now = Instant::now();
@@ -118,6 +154,10 @@ fn requires_access_control(command: &str) -> bool {
     ACCESS_CONTROLLED_COMMANDS
         .iter()
         .any(|entry| entry.eq_ignore_ascii_case(command))
+}
+
+pub(crate) fn command_access_allowed(user_id: i64, chat_id: i64, command: &str) -> bool {
+    !requires_access_control(command) || is_access_allowed(user_id, chat_id)
 }
 
 pub async fn check_access_control(bot: &Bot, message: &Message, command: &str) -> bool {

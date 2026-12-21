@@ -35,7 +35,35 @@ fn telegram_error_is_retryable(err: &RequestError) -> bool {
 /// failures up to [`TELEGRAM_RETRY_ATTEMPTS`] times. Flood-control errors
 /// wait the server-specified interval; other transient errors back off
 /// exponentially from 1.5s. Permanent errors are returned at once.
-pub async fn retry_telegram<T, R, F>(op_name: &str, mut make_request: F) -> Result<T, RequestError>
+pub async fn retry_telegram<T, R, F>(op_name: &str, make_request: F) -> Result<T, RequestError>
+where
+    F: FnMut() -> R,
+    R: IntoFuture<Output = Result<T, RequestError>>,
+{
+    retry_when(op_name, make_request, telegram_error_is_retryable).await
+}
+
+/// A confirmed flood-control rejection is safe to retry even when a lost
+/// response could otherwise duplicate a message or poll.
+pub(crate) async fn retry_after_only<T, R, F>(
+    op_name: &str,
+    make_request: F,
+) -> Result<T, RequestError>
+where
+    F: FnMut() -> R,
+    R: IntoFuture<Output = Result<T, RequestError>>,
+{
+    retry_when(op_name, make_request, |error| {
+        matches!(error, RequestError::RetryAfter(_))
+    })
+    .await
+}
+
+async fn retry_when<T, R, F>(
+    op_name: &str,
+    mut make_request: F,
+    retry: impl Fn(&RequestError) -> bool,
+) -> Result<T, RequestError>
 where
     F: FnMut() -> R,
     R: IntoFuture<Output = Result<T, RequestError>>,
@@ -47,7 +75,7 @@ where
         match make_request().await {
             Ok(value) => return Ok(value),
             Err(err) => {
-                if !telegram_error_is_retryable(&err) || attempt >= TELEGRAM_RETRY_ATTEMPTS {
+                if !retry(&err) || attempt >= TELEGRAM_RETRY_ATTEMPTS {
                     return Err(err);
                 }
                 warn!("{op_name} attempt {attempt} failed: {err}");
@@ -60,6 +88,18 @@ where
             }
         }
     }
+}
+
+/// Recognize a whole leading flag even after a phone replaces two hyphens.
+pub(crate) fn strip_flag<'a>(input: &'a str, flag: &str) -> Option<&'a str> {
+    let input = input.trim();
+    let option = input
+        .strip_prefix("--")
+        .or_else(|| input.strip_prefix(['—', '–']))?;
+    let (name, rest) = option
+        .split_once(char::is_whitespace)
+        .unwrap_or((option, ""));
+    name.eq_ignore_ascii_case(flag).then(|| rest.trim())
 }
 
 /// Generation succeeded, but Telegram did not confirm photo delivery.
@@ -119,6 +159,53 @@ pub(crate) struct GifUserError(pub &'static str);
 #[error("GIF delivery failed: {0}")]
 pub(crate) struct GifDeliveryError(pub RequestError);
 
+#[derive(Debug, thiserror::Error)]
+#[error("Answer delivery failed: {0}")]
+pub(crate) struct AnswerDeliveryError(#[source] pub RequestError);
+
+pub(crate) fn terminal_error_message(error: &anyhow::Error, failure_text: &str) -> (String, bool) {
+    let mut partial_delivery = false;
+    let text = if error.is::<crate::utils::timing::OperationDeadlineExceeded>() {
+        "This request reached its time limit. Please try a smaller request.".to_string()
+    } else if let Some(audio_error) = error.downcast_ref::<crate::llm::media::AudioInputError>() {
+        audio_error.to_string()
+    } else if let Some(gemini_error) =
+        error.downcast_ref::<crate::llm::gemini::GeminiTextResponseError>()
+    {
+        gemini_error.user_message().to_string()
+    } else if let Some(usage_limit) =
+        error.downcast_ref::<crate::llm::codex_quota::CodexUsageLimitError>()
+    {
+        usage_limit.user_message()
+    } else if let Some(delivery_error) = error.downcast_ref::<ImageDeliveryError>() {
+        partial_delivery = delivery_error.delivered > 0;
+        delivery_error.user_message()
+    } else if let Some(gif_error) = error.downcast_ref::<GifUserError>() {
+        gif_error.0.to_string()
+    } else if error.is::<GifDeliveryError>() {
+        "The GIF was generated, but Telegram did not confirm the update. It may already be visible; check the existing message before trying again.".to_string()
+    } else if error.is::<AnswerDeliveryError>() {
+        "The answer was generated, but Telegram did not confirm delivery. It may already be visible; check the chat before trying again.".to_string()
+    } else if let Some(delivery_error) = error.downcast_ref::<VideoDeliveryError>() {
+        delivery_error.user_message()
+    } else if let Some(video_error) = error.downcast_ref::<crate::llm::VideoGenerationError>() {
+        format!("Failed to generate your video: {}", video_error.0)
+    } else if let Some(video_error) = error.downcast_ref::<crate::llm::vid2_video::Vid2Error>() {
+        match video_error {
+            crate::llm::vid2_video::Vid2Error::Timeout => {
+                "Video generation reached its time limit. The server job may still be running."
+                    .to_string()
+            }
+            crate::llm::vid2_video::Vid2Error::Generation(detail) => {
+                format!("Failed to generate your video: {detail}.")
+            }
+        }
+    } else {
+        failure_text.to_string()
+    };
+    (text, partial_delivery)
+}
+
 /// Every post-status operation either completes normally or attempts a terminal
 /// edit. A failed edit must never replace the error that caused the command to fail.
 pub async fn run_with_status_message<T>(
@@ -129,48 +216,11 @@ pub async fn run_with_status_message<T>(
     work: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
     run_with_status_report(work, |error| {
-        let mut partial_delivery = false;
-        let text = if error.is::<crate::utils::timing::OperationDeadlineExceeded>() {
-            "This request reached its time limit. Please try a smaller request.".to_string()
-        } else if let Some(audio_error) = error.downcast_ref::<crate::llm::media::AudioInputError>() {
-            audio_error.to_string()
-        } else if let Some(gemini_error) =
-            error.downcast_ref::<crate::llm::gemini::GeminiTextResponseError>()
-        {
-            gemini_error.user_message().to_string()
-        } else if let Some(usage_limit) =
-            error.downcast_ref::<crate::llm::codex_quota::CodexUsageLimitError>()
-        {
-            usage_limit.user_message()
-        } else if let Some(delivery_error) = error.downcast_ref::<ImageDeliveryError>() {
-            partial_delivery = delivery_error.delivered > 0;
-            delivery_error.user_message()
-        } else if let Some(gif_error) = error.downcast_ref::<GifUserError>() {
-            gif_error.0.to_string()
-        } else if error.is::<GifDeliveryError>() {
-            "The GIF was generated, but Telegram did not confirm the update. It may already be visible; check the existing message before trying again.".to_string()
-        } else if let Some(delivery_error) = error.downcast_ref::<VideoDeliveryError>() {
-            delivery_error.user_message()
-        } else if let Some(video_error) = error.downcast_ref::<crate::llm::VideoGenerationError>()
-        {
-            format!("Failed to generate your video: {}", video_error.0)
-        } else if let Some(video_error) = error.downcast_ref::<crate::llm::vid2_video::Vid2Error>()
-        {
-            match video_error {
-                crate::llm::vid2_video::Vid2Error::Timeout => {
-                    "Video generation reached its time limit. The server job may still be running."
-                        .to_string()
-                }
-                crate::llm::vid2_video::Vid2Error::Generation(detail) => {
-                    format!("Failed to generate your video: {detail}.")
-                }
-            }
-        } else {
-            failure_text.to_string()
-        };
+        let (text, partial_delivery) = terminal_error_message(error, failure_text);
         async move {
             let reported = retry_telegram("terminal command status", || {
-                bot.edit_message_text(chat_id, message_id).text(text.clone())
+                bot.edit_message_text(chat_id, message_id)
+                    .text(text.clone())
             })
             .await;
             if let Err(report_error) = reported {
@@ -447,6 +497,31 @@ mod tests {
 
         assert!(matches!(result, Err(RequestError::Io(_))));
         assert_eq!(calls.load(Ordering::SeqCst), TELEGRAM_RETRY_ATTEMPTS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_flood_control_retries_but_ambiguous_send_stops() {
+        let calls = AtomicUsize::new(0);
+        let result = retry_after_only("send", || {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err::<(), _>(if attempt == 0 {
+                RequestError::RetryAfter(Seconds::from_seconds(2))
+            } else {
+                RequestError::Io(io::Error::other("lost response").into())
+            }))
+        })
+        .await;
+        assert!(matches!(result, Err(RequestError::Io(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn phone_dashes_and_whole_flag_names() {
+        for flag in ["--live", "  —LIVE  ", "–Live"] {
+            assert_eq!(strip_flag(flag, "live"), Some(""));
+        }
+        assert_eq!(strip_flag("—Ranked  3  ", "ranked"), Some("3"));
+        assert_eq!(strip_flag("--livestream", "live"), None);
     }
 
     #[tokio::test(start_paused = true)]

@@ -8,7 +8,7 @@ pub use selection_ui::{model_selection_callback, MODEL_CALLBACK_PREFIX};
 
 mod model_resolution;
 
-mod chat_search;
+pub(crate) mod chat_search;
 
 mod process;
 

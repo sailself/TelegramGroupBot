@@ -6,6 +6,7 @@ use teloxide::types::{ChatAction, MessageId};
 use tracing::{error, info, warn};
 
 use crate::agents::step::WallClock;
+use crate::agents::tldr::DIGEST_INSTRUCTIONS;
 use crate::config::CONFIG;
 use crate::db::models::MessageRow;
 use crate::handlers::access::check_command_access_and_rate_limit;
@@ -14,7 +15,7 @@ use crate::handlers::agent_model_picker::{
 };
 use crate::handlers::content::create_telegraph_answer;
 use crate::handlers::image::generate_image_with_configured_default;
-use crate::handlers::responses::{send_response, ResponseContent};
+use crate::handlers::responses::{send_response_with_keyboard, ResponseContent};
 use crate::llm::audit::create_command_audit_context;
 use crate::llm::media::detect_mime_type;
 use crate::llm::resolved_model::ResolvedTextModel;
@@ -27,6 +28,9 @@ use crate::utils::progress::ProgressReporter;
 use crate::utils::telegram::{send_message_with_retry, start_chat_action_heartbeat};
 use crate::utils::timing::{complete_command_timer, start_command_timer, CommandTimer};
 
+mod digest;
+pub(crate) use digest::{digest_callback, digest_context};
+
 /// Legacy single-call /tldr: the whole history in one prompt. Used below the
 /// map-reduce threshold and as the fallback when the pipeline cannot start.
 async fn tldr_single_call(
@@ -37,7 +41,8 @@ async fn tldr_single_call(
     let chat_content = crate::llm::prompting::wrap_chat_history(
         &crate::llm::prompting::format_tldr_chat_content(messages),
     );
-    let system_prompt = TLDR_SYSTEM_PROMPT.replace("{bot_name}", &CONFIG.telegraph.author_name);
+    let mut system_prompt = TLDR_SYSTEM_PROMPT.replace("{bot_name}", &CONFIG.telegraph.author_name);
+    system_prompt.push_str(DIGEST_INSTRUCTIONS);
     call_resolved_text_model(
         model,
         crate::llm::text_model::TextCallRequest {
@@ -72,11 +77,11 @@ pub async fn tldr_handler(
     message: Message,
     count: Option<String>,
 ) -> Result<()> {
-    if check_command_access_and_rate_limit(&bot, &message, "tldr")
-        .await
-        .is_none()
-    {
+    let Some(mut owner) = check_command_access_and_rate_limit(&bot, &message, "tldr").await else {
         return Ok(());
+    };
+    if message.sender_chat.is_some() || message.from.as_ref().is_none_or(|user| user.is_bot) {
+        owner = 0;
     }
     let heavy_permit = state.acquire_heavy_command_permit().await;
 
@@ -113,6 +118,7 @@ pub async fn tldr_handler(
         messages.drain(..skip);
     }
     let job = TldrJob {
+        owner,
         chat_id: message.chat.id,
         messages,
         truncated_to_cap,
@@ -211,6 +217,7 @@ impl TldrAttempt<'_> {
 
 /// What `/tldr` summarizes, gathered before the model is chosen.
 struct TldrJob {
+    owner: i64,
     chat_id: ChatId,
     messages: Vec<MessageRow>,
     truncated_to_cap: bool,
@@ -220,6 +227,7 @@ struct TldrJob {
 
 async fn run_tldr(bot: Bot, state: AppState, job: TldrJob, model: ChosenAgentModel) -> Result<()> {
     let TldrJob {
+        owner,
         chat_id,
         messages,
         truncated_to_cap,
@@ -262,20 +270,21 @@ async fn run_tldr(bot: Bot, state: AppState, job: TldrJob, model: ChosenAgentMod
         }
     };
 
-    let (mut summary_text, summary_model) = response;
+    let (summary_text, summary_model) = response;
+    let (summary_body, digest) = digest::Digest::extract(&summary_text, chat_id, &messages);
+    let mut summary_text = format!("{}{summary_body}", digest.markdown());
+    if summary_text.trim().is_empty() {
+        bot.edit_message_text(chat_id, status_message_id).text(TLDR_FAILURE_TEXT)
+        .await?;
+        complete_command_timer(&mut timer, "error", Some("empty_summary".to_string()));
+        return Ok(());
+    }
     if truncated_to_cap {
         summary_text = format!(
             "（注：消息数量超过上限，本次仅总结最近 {} 条消息。）\n\n{}",
             CONFIG.agents.tldr_max_messages, summary_text
         );
     }
-    if summary_text.trim().is_empty() {
-        bot.edit_message_text(chat_id, status_message_id).text("Failed to generate a summary. Please try again later.")
-        .await?;
-        complete_command_timer(&mut timer, "error", Some("empty_summary".to_string()));
-        return Ok(());
-    }
-
     let mut infographic_url = None;
     if CONFIG.agents.enable_tldr_infographic {
         let _ = bot
@@ -343,12 +352,14 @@ Use the same language as the summary text for any labels.\
             create_telegraph_answer("Message Summary with Infographic", &telegraph_content, Some(&summary_model), None).await;
     }
 
+    let keyboard = digest.publish(chat_id, status_message_id, owner, &summary_text, &messages);
+    let followup = "回复这条消息并使用 `/q 你的问题`，可以继续追问。";
     let final_message = if let Some(url) = telegraph_url {
-        ResponseContent::new(format!("Chat summary with infographic: [View it here](<{url}>)")).with_model(&summary_model)
+        ResponseContent::new(format!("Chat summary with infographic: [View it here](<{url}>)\n\n{followup}")).with_model(&summary_model)
     } else if let Some(url) = infographic_url {
-        ResponseContent::new(format!("{summary_text}\n\nInfographic: [View it here](<{url}>)")).with_model(&summary_model)
+        ResponseContent::new(format!("{summary_text}\n\nInfographic: [View it here](<{url}>)\n\n{followup}")).with_model(&summary_model)
     } else {
-        ResponseContent::new(summary_text).with_model(&summary_model)
+        ResponseContent::new(format!("{summary_text}\n\n{followup}")).with_model(&summary_model)
     };
 
     if CONFIG.agents.enable_tldr_infographic {
@@ -357,14 +368,19 @@ Use the same language as the summary text for any labels.\
             .await;
     }
 
-    send_response(
+    if let Err(err) = send_response_with_keyboard(
         &bot,
         chat_id,
         status_message_id,
         &final_message,
         "Message Summary",
+        Some(&keyboard),
     )
-    .await?;
+    .await
+    {
+        digest::remove_digest(chat_id, status_message_id);
+        return Err(err);
+    }
     complete_command_timer(&mut timer, "success", None);
 
     Ok(())

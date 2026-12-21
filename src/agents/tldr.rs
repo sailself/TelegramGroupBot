@@ -27,6 +27,12 @@ const DEGRADED_EXCERPT_MAX_CHARS: usize = 2_500;
 const CHUNK_RETRY_DELAY_MS: u64 = 1_500;
 const MAX_TLDR_MAP_CONCURRENCY: usize = 3;
 
+pub(crate) const DIGEST_INSTRUCTIONS: &str = r#"
+保留上述完整的 Markdown 总结。最后另起一行附加一个以 ```digest 开头、以 ``` 结尾的 JSON 代码块：
+{"topics":[{"title":"简短话题标题","detail":"一句话说明","message_ids":[123]}],"decisions":[],"questions":[]}
+三个数组分别包含主要话题、明确做出的决定和讨论中尚未解答的问题，每类最多 4 项。每项给出 1–3 个支持它的实际 message_id（整数），只引用输入或分段小结中明确提供且直接支持该项的 ID；不要引用仅在 reply_to_message_id 字段出现的 ID。不要生成消息链接。没有有效证据时留空数组。
+"#;
+
 /// The pipeline either produces a final summary, or signals that the caller
 /// should run the single-call path over the full history.
 pub type TldrOutcome = PipelineOutcome<ModelAnswer>;
@@ -130,7 +136,8 @@ pub async fn summarize_messages_map_reduce(
     // Reduce: merge with the configured default model.
     progress.update_now("Merging partial summaries...").await;
     let merge_input = build_merge_input(&chunk_summaries);
-    let system_prompt = TLDR_MERGE_PROMPT.replace("{bot_name}", &CONFIG.telegraph.author_name);
+    let mut system_prompt = TLDR_MERGE_PROMPT.replace("{bot_name}", &CONFIG.telegraph.author_name);
+    system_prompt.push_str(DIGEST_INSTRUCTIONS);
     let (text, model_display) = call_resolved_text_model(
         final_model,
         crate::llm::text_model::TextCallRequest {
@@ -158,6 +165,9 @@ async fn summarize_chunk(
     audit_context: Option<&LlmAuditContext>,
 ) -> Result<String> {
     let content = wrap_chat_history(&format_tldr_chat_content(chunk));
+    let system_prompt = format!(
+        "{TLDR_CHUNK_PROMPT}\n在每条主要话题、明确做出的决定和未解问题之后标注 1–3 个直接支持它的实际 message_id。保留结论和证据 ID 的对应关系。不要引用仅在 reply_to_message_id 字段出现的 ID。"
+    );
 
     let mut last_error: Option<anyhow::Error> = None;
     for attempt in 0..2 {
@@ -166,7 +176,7 @@ async fn summarize_chunk(
         }
         match call_step_text(crate::agents::step::StepCallRequest {
             step_model,
-            system_prompt: TLDR_CHUNK_PROMPT,
+            system_prompt: &system_prompt,
             user_content: &content,
             media_files: &[],
             json_schema: None,

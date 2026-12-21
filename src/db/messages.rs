@@ -204,7 +204,7 @@ impl Database {
         let mut rows = sqlx::query_as::<_, MessageRow>(
             "SELECT message_id, chat_id, user_id, username, text, date, reply_to_message_id, asks_ai, ai_command, is_synthetic_record \
              FROM messages WHERE chat_id = ? AND message_id >= ? AND text IS NOT NULL AND text NOT LIKE '/%' \
-             ORDER BY date DESC LIMIT ?",
+             ORDER BY message_id DESC LIMIT ?",
         )
         .bind(chat_id)
         .bind(message_id)
@@ -212,6 +212,27 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
 
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Select the nearest stored text messages preceding the given ID.
+    pub async fn select_messages_before_id(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MessageRow>> {
+        let mut rows = sqlx::query_as::<_, MessageRow>(
+            "SELECT message_id, chat_id, user_id, username, text, date, reply_to_message_id, asks_ai, ai_command, is_synthetic_record \
+             FROM messages WHERE chat_id = ? AND message_id < ? AND text IS NOT NULL AND text NOT LIKE '/%' \
+             ORDER BY message_id DESC LIMIT ?",
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .bind(limit.max(1))
+        .fetch_all(&self.pool)
+        .await?;
         rows.reverse();
         Ok(rows)
     }
@@ -1268,5 +1289,38 @@ mod tests {
 
         let ids: Vec<i64> = rows.iter().map(|row| row.message_id).collect();
         assert_eq!(ids, vec![3, 4, 5], "newest three, ascending");
+    }
+
+    #[tokio::test]
+    async fn earlier_messages_are_bounded_exclusive_and_chat_local() {
+        let db = init_test_db("select-before-id-limit").await;
+        let chat = -1001374348670_i64;
+        for (message_id, chat_id, text) in [
+            (1, chat, "first"),
+            (2, chat, "second"),
+            (3, chat, "/tldr"),
+            (3, chat - 1, "outside"),
+            (4, chat, "fourth"),
+            (5, chat, "anchor"),
+            (6, chat, "later"),
+        ] {
+            insert_count_message(
+                &db,
+                message_id,
+                chat_id,
+                Some(1001),
+                Some("Alice"),
+                text,
+                at("2026-09-01T10:00:00Z"),
+                false,
+                false,
+            )
+            .await;
+        }
+
+        let rows = db.select_messages_before_id(chat, 5, 2).await.unwrap();
+        let ids: Vec<i64> = rows.iter().map(|row| row.message_id).collect();
+        assert_eq!(ids, vec![2, 4]);
+        assert!(rows.iter().all(|row| row.chat_id == chat));
     }
 }

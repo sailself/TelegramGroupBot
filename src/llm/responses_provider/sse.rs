@@ -1,12 +1,116 @@
 //! SSE parsing for the Responses API's streaming transport.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::llm::transport::sse::for_each_sse_data_payload;
+use crate::llm::answer_preview::{self, PreviewText};
+use crate::llm::transport::sse::{for_each_sse_data_payload, SseFrames};
+
+pub(super) struct ResponsesPreview {
+    frames: SseFrames,
+    items: HashMap<String, bool>,
+    text: PreviewText,
+    has_tools: bool,
+    function_call: bool,
+}
+
+impl ResponsesPreview {
+    pub(super) fn begin(has_tools: bool) -> Option<Self> {
+        Some(Self {
+            frames: SseFrames::default(),
+            items: HashMap::new(),
+            text: PreviewText::begin()?,
+            has_tools,
+            function_call: false,
+        })
+    }
+
+    pub(super) fn push(&mut self, chunk: &[u8]) {
+        if self.function_call || !self.text.can_grow() {
+            return;
+        }
+        self.frames.push(chunk, |payload| {
+            let Ok(header) = serde_json::from_str::<SseEventHeader<'_>>(payload) else {
+                return true;
+            };
+            match header.event_type.as_deref() {
+                Some(
+                    "response.function_call_arguments.delta"
+                    | "response.function_call_arguments.done",
+                ) => {
+                    self.function_call = true;
+                }
+                Some(kind @ ("response.output_item.added" | "response.output_item.done")) => {
+                    if let Ok(event) = serde_json::from_str::<PreviewItemEvent<'_>>(payload) {
+                        if let Some(item) = event.item {
+                            self.function_call = item.kind.as_deref() == Some("function_call");
+                            if kind == "response.output_item.added" {
+                                if let Some(id) = item.id {
+                                    let visible = item.kind.as_deref() == Some("message")
+                                        && item.role.as_deref() == Some("assistant")
+                                        && preview_phase(item.phase.as_deref(), self.has_tools);
+                                    self.items.insert(id.into_owned(), visible);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("response.output_text.delta") => {
+                    if let Ok(event) = serde_json::from_str::<TextDelta<'_>>(payload) {
+                        let allowed = event
+                            .item_id
+                            .as_deref()
+                            .and_then(|id| self.items.get(id))
+                            .copied()
+                            .unwrap_or(!self.has_tools);
+                        if let Some(delta) = event.delta.filter(|_| allowed) {
+                            self.text.push(&delta);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if self.function_call {
+                answer_preview::reset();
+            }
+            !self.function_call && self.text.can_grow()
+        });
+    }
+}
+
+fn preview_phase(phase: Option<&str>, has_tools: bool) -> bool {
+    phase == Some("final_answer") || (phase.is_none() && !has_tools)
+}
+
+#[derive(Deserialize)]
+struct PreviewItemEvent<'a> {
+    #[serde(borrow)]
+    item: Option<PreviewItem<'a>>,
+}
+
+#[derive(Deserialize)]
+struct PreviewItem<'a> {
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    role: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    phase: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct TextDelta<'a> {
+    #[serde(borrow)]
+    item_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    delta: Option<Cow<'a, str>>,
+}
 
 #[derive(Deserialize)]
 struct SseEventHeader<'a> {
@@ -231,10 +335,23 @@ pub(super) fn extract_response_output_items(response: &Value) -> Vec<Value> {
 pub(super) fn extract_response_text(output_items: &[Value]) -> String {
     let mut text_parts = Vec::new();
     let mut reasoning_parts = Vec::new();
+    let answer_only = answer_preview::requires_answer_text();
+    if answer_only
+        && output_items
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+    {
+        // This turn goes back into the tool transcript. Its text is a preamble.
+        answer_preview::reset();
+        return String::new();
+    }
 
     for item in output_items {
         match item.get("type").and_then(|value| value.as_str()) {
             Some("message") => {
+                if answer_only && !preview_phase(item.get("phase").and_then(Value::as_str), false) {
+                    continue;
+                }
                 if let Some(content_items) = item.get("content").and_then(|value| value.as_array())
                 {
                     for content_item in content_items {
@@ -252,7 +369,7 @@ pub(super) fn extract_response_text(output_items: &[Value]) -> String {
                     }
                 }
             }
-            Some("reasoning") => {
+            Some("reasoning") if !answer_only => {
                 if let Some(summary_items) = item.get("summary").and_then(|value| value.as_array())
                 {
                     for summary_item in summary_items {
@@ -275,4 +392,64 @@ pub(super) fn extract_response_text(output_items: &[Value]) -> String {
         return text_parts.join("\n");
     }
     reasoning_parts.join("\n")
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use crate::llm::answer_preview::with_preview;
+    use tokio::sync::watch;
+
+    #[tokio::test]
+    async fn tool_turn_emits_only_final_assistant_text_deltas() {
+        let (tx, rx) = watch::channel(String::new());
+        with_preview(tx, async {
+            let mut preview = ResponsesPreview::begin(true).unwrap();
+            for event in [
+                json!({"type": "response.output_text.delta", "item_id": "unknown", "delta": "unclassified"}),
+                json!({"type": "response.output_item.added", "item": {
+                    "id": "intro", "type": "message", "role": "assistant", "phase": "commentary"
+                }}),
+                json!({"type": "response.output_text.delta", "item_id": "intro", "delta": "preamble"}),
+                json!({"type": "response.reasoning_summary_text.delta", "delta": "private"}),
+                json!({"type": "response.output_item.added", "item": {
+                    "id": "answer", "type": "message", "role": "assistant", "phase": "final_answer"
+                }}),
+                json!({"type": "response.output_text.delta", "item_id": "answer", "delta": "Visible"}),
+                json!({"type": "response.output_text.delta", "item_id": "answer", "delta": " answer"}),
+            ] {
+                preview.push(format!("data: {event}\n\n").as_bytes());
+            }
+            assert_eq!(&*rx.borrow(), "Visible answer");
+
+            // Once a turn issues a function call, its preview resets and stops.
+            let mut tool_preview = ResponsesPreview::begin(false).unwrap();
+            for event in [
+                json!({"type": "response.output_item.added", "item": {
+                    "id": "pre", "type": "message", "role": "assistant"
+                }}),
+                json!({"type": "response.output_text.delta", "item_id": "pre", "delta": "Preamble"}),
+                json!({"type": "response.function_call_arguments.delta", "delta": "tool"}),
+                json!({"type": "response.output_item.added", "item": {
+                    "id": "after", "type": "message", "role": "assistant", "phase": "final_answer"
+                }}),
+                json!({"type": "response.output_text.delta", "item_id": "after", "delta": "Suppressed"}),
+            ] {
+                tool_preview.push(format!("data: {event}\n\n").as_bytes());
+            }
+            assert_eq!(&*rx.borrow(), "");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn private_final_reply_cannot_use_reasoning_or_commentary_as_an_answer() {
+        let (tx, _rx) = watch::channel(String::new());
+        with_preview(tx, async {
+            let output = [
+                json!({"type":"message", "phase":"commentary", "content":[{"type":"output_text", "text":"Checking..."}]}),
+                json!({"type":"reasoning", "summary":[{"text":"thinking"}]}),
+            ];
+            assert!(extract_response_text(&output).is_empty());
+        }).await;
+    }
 }
