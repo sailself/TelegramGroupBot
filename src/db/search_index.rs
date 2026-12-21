@@ -123,6 +123,35 @@ impl Database {
         }
 
         let query_spec = normalize_search_query(query);
+        self.search_normalized(chat_id, query_spec, limit, offset)
+            .await
+    }
+
+    /// Similar-message search needs a short, selective set of terms from a
+    /// potentially long message. Keep tokenization off Tokio and reuse it.
+    pub(crate) async fn similar_chat_messages(
+        &self,
+        chat_id: i64,
+        text: String,
+        limit: i64,
+    ) -> Result<Vec<ChatSearchHit>> {
+        if !self.is_search_ready() {
+            return Err(anyhow!(SEARCH_INDEX_REBUILDING_ERROR));
+        }
+        let query = tokio::task::spawn_blocking(move || similarity_terms(&text)).await?;
+        if query.semantic_tokens.is_empty() && query.tag_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.search_normalized(chat_id, query, limit, 0).await
+    }
+
+    async fn search_normalized(
+        &self,
+        chat_id: i64,
+        query_spec: crate::db::search::SearchQuery,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ChatSearchHit>> {
         if query_spec.semantic_tokens.is_empty() && query_spec.tag_tokens.is_empty() {
             return Err(anyhow!("query must contain searchable text"));
         }
@@ -279,6 +308,77 @@ fn insert_stage_hit(merged: &mut HashMap<i64, PendingHit>, hit: PendingHit) {
                 slot.insert(hit);
             }
         }
+    }
+}
+
+fn similarity_terms(text: &str) -> crate::db::search::SearchQuery {
+    let mut spec = normalize_search_query(text);
+    spec.phrase_text = None;
+    spec.phrase_eligible = false;
+    let mut seen = std::collections::HashSet::new();
+    spec.semantic_tokens.retain(|term| {
+        term.chars().count() > 1
+            && !matches!(
+                term.as_str(),
+                "the"
+                    | "and"
+                    | "to"
+                    | "it"
+                    | "for"
+                    | "is"
+                    | "in"
+                    | "of"
+                    | "that"
+                    | "this"
+                    | "with"
+                    | "as"
+                    | "on"
+                    | "at"
+                    | "be"
+                    | "are"
+                    | "was"
+                    | "or"
+                    | "an"
+                    | "from"
+                    | "you"
+                    | "we"
+                    | "my"
+                    | "have"
+                    | "has"
+                    | "do"
+                    | "not"
+                    | "一个"
+                    | "这个"
+                    | "那个"
+                    | "就是"
+                    | "我们"
+                    | "他们"
+                    | "可以"
+                    | "什么"
+                    | "没有"
+                    | "还是"
+                    | "但是"
+            )
+            && seen.insert(term.clone())
+    });
+    spec.semantic_tokens.truncate(8);
+    // Domain tags still make URL-only messages useful. Avoid a chat-wide
+    // "has URL" match when the anchor has a more specific domain.
+    spec.tag_tokens.retain(|tag| tag != "has_url");
+    spec.tag_tokens.truncate(4);
+    spec
+}
+
+#[cfg(test)]
+mod similar_tests {
+    use super::*;
+    #[test]
+    fn similarity_keeps_specific_terms_and_url_tags() {
+        let spec = similarity_terms("is this the oak calibration of the oak");
+        assert_eq!(spec.semantic_tokens, ["oak", "calibration"]);
+        let spec = similarity_terms("https://example.com/article");
+        assert!(!spec.tag_tokens.is_empty());
+        assert!(!spec.tag_tokens.iter().any(|tag| tag == "has_url"));
     }
 }
 

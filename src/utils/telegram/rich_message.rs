@@ -40,6 +40,21 @@ impl RichUpdate {
     }
 }
 
+/// Only an explicit selection on a local, direct reply narrows the request.
+/// Telegram also synthesizes automatic quotes, which are often truncated.
+pub(crate) fn manual_quote(message: &Message) -> Option<String> {
+    message
+        .reply_to_message()
+        .filter(|reply| reply.chat.id == message.chat.id)?;
+    let quote = message.quote().filter(|q| q.is_manual)?;
+    let selected = quote
+        .project_rich_texts()
+        .map(|v| v.text)
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| quote.text.clone());
+    (!selected.trim().is_empty()).then_some(selected)
+}
+
 fn project_message(message: &mut Message) -> Option<(Vec<RichMedia>, Vec<RichMention>)> {
     let RichMessageContent {
         text,
@@ -98,6 +113,27 @@ mod tests {
         fields["date"] = json!(1);
         fields["chat"] = json!({"id":5,"type":"private"});
         decode_update(json!({"update_id":1,"message":fields}))
+    }
+
+    #[test]
+    fn manual_quote_prefers_rich_selection_and_ignores_automatic_previews() {
+        let selected = |quote: Value| {
+            let (message, _) = project(json!({
+                "text":"/q","quote":quote,
+                "reply_to_message":{"message_id":4,"date":1,"chat":{"id":5,"type":"private"},"text":"Full text"}
+            }));
+            manual_quote(&message)
+        };
+        assert_eq!(selected(json!({"text":"Full","position":0})), None);
+        assert_eq!(
+            selected(json!({"text":"text","position":5,"is_manual":true})).as_deref(),
+            Some("text")
+        );
+        assert_eq!(
+            selected(json!({"text":"","position":1,"is_manual":true,"rich_texts":["one","two"]}))
+                .as_deref(),
+            Some("one\ntwo")
+        );
     }
 
     #[test]

@@ -70,6 +70,15 @@ where
         }
     }
 
+    /// Remove and return the value stored under `key`, if present.
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.entries.remove(key).map(|entry| entry.value)
+    }
+
     /// Store `value` under `key`, replacing any previous entry and making
     /// this the newest entry for eviction purposes.
     pub fn insert(&mut self, key: K, value: V) {

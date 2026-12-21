@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, MutexGuard};
-use teloxide::types::{FileId, MediaGroupId, MessageId};
+use teloxide::types::{ChatId, FileId, MediaGroupId, MessageId};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
@@ -39,6 +39,8 @@ impl QaCommandMode {
 
 #[derive(Debug)]
 pub struct PendingQRequest {
+    pub message_thread_id: Option<teloxide::types::ThreadId>,
+    pub is_private: bool,
     pub user_id: i64,
     /// The question every model but Gemini reads: YouTube links stay in the text.
     pub query: String,
@@ -369,6 +371,9 @@ impl<T> PendingEntryGuard<'_, T> {
 
 #[derive(Debug, Clone)]
 pub struct MediaGroupItem {
+    /// For a Live Photo, the motion file and optional MIME hint. When the
+    /// still is missing, file_id equals the motion ID and image paths skip it.
+    pub motion: Option<(FileId, Option<String>)>,
     pub message_id: MessageId,
     pub file_id: FileId,
     pub is_document: bool,
@@ -382,6 +387,10 @@ struct MediaGroupState {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) picker_menus: PendingRequests<crate::handlers::picker::SharedMenu>,
+    pub(crate) answer_drafts: crate::handlers::answer_draft::DraftRegistry,
+    pub(crate) pending_social_catchups: PendingRequests<crate::handlers::social::PendingCatchup>,
+    pub(crate) pending_social_votes: PendingRequests<crate::handlers::social::PendingSocialVote>,
     pub db: Database,
     pub bot_user_id: i64,
     pub bot_username_lower: String,
@@ -393,7 +402,7 @@ pub struct AppState {
     pub pending_codex_reasoning_requests: PendingRequests<PendingCodexReasoningRequest>,
     pub active_codex_login: Arc<Mutex<Option<ActiveCodexLogin>>>,
     pub codex_auth_flow_lock: Arc<AsyncMutex<()>>,
-    media_groups: Arc<Mutex<HashMap<MediaGroupId, MediaGroupState>>>,
+    media_groups: Arc<Mutex<HashMap<(ChatId, MediaGroupId), MediaGroupState>>>,
     heavy_command_semaphore: Arc<Semaphore>,
     heavy_command_waiters: Arc<AtomicUsize>,
 }
@@ -412,6 +421,10 @@ impl AppState {
             db,
             bot_user_id,
             bot_username_lower,
+            picker_menus: PendingRequests::new(),
+            answer_drafts: Default::default(),
+            pending_social_catchups: PendingRequests::new(),
+            pending_social_votes: PendingRequests::new(),
             pending_q_requests: PendingRequests::new(),
             pending_image_requests: PendingRequests::new(),
             pending_agent_model_requests: PendingRequests::new(),
@@ -463,12 +476,20 @@ impl AppState {
         self.heavy_command_waiters.load(Ordering::Relaxed)
     }
 
-    pub fn store_media_group_item(&self, media_group_id: &MediaGroupId, item: MediaGroupItem) {
+    pub fn store_media_group_item(
+        &self,
+        chat_id: ChatId,
+        media_group_id: &MediaGroupId,
+        item: MediaGroupItem,
+    ) {
         let now = Instant::now();
         let mut groups = self.media_groups.lock();
-        if let Some(entry) = groups.get_mut(media_group_id) {
+        if let Some(entry) = groups.get_mut(&(chat_id, media_group_id.clone())) {
             entry.last_updated = now;
-            entry.items.push(item);
+            let at = entry
+                .items
+                .partition_point(|other| other.message_id.0 <= item.message_id.0);
+            entry.items.insert(at, item);
             return;
         }
         let max_items = CONFIG.telegram.media_group_max_items;
@@ -486,7 +507,7 @@ impl AppState {
             groups.remove(&oldest_key);
         }
         groups.insert(
-            media_group_id.clone(),
+            (chat_id, media_group_id.clone()),
             MediaGroupState {
                 items: vec![item],
                 last_updated: now,
@@ -494,24 +515,54 @@ impl AppState {
         );
     }
 
-    pub fn media_group_items(&self, media_group_id: &MediaGroupId) -> Vec<MediaGroupItem> {
-        self.album_images(media_group_id, false)
+    pub fn media_group_items(
+        &self,
+        chat_id: ChatId,
+        media_group_id: &MediaGroupId,
+    ) -> Vec<MediaGroupItem> {
+        self.album_images(chat_id, media_group_id, false)
     }
 
     pub fn album_images(
         &self,
+        chat_id: ChatId,
         media_group_id: &MediaGroupId,
         include_documents: bool,
     ) -> Vec<MediaGroupItem> {
+        self.album_items(chat_id, media_group_id, include_documents, false)
+    }
+
+    pub fn album_inputs(
+        &self,
+        chat_id: ChatId,
+        media_group_id: &MediaGroupId,
+    ) -> Vec<MediaGroupItem> {
+        self.album_items(chat_id, media_group_id, false, true)
+    }
+
+    fn album_items(
+        &self,
+        chat_id: ChatId,
+        media_group_id: &MediaGroupId,
+        include_documents: bool,
+        allow_motion: bool,
+    ) -> Vec<MediaGroupItem> {
         let mut groups = self.media_groups.lock();
         groups
-            .get_mut(media_group_id)
+            .get_mut(&(chat_id, media_group_id.clone()))
             .map(|group| {
                 group.last_updated = Instant::now();
                 group
                     .items
                     .iter()
                     .filter(|item| include_documents || !item.is_document)
+                    .filter(|item| {
+                        allow_motion
+                            || item
+                                .motion
+                                .as_ref()
+                                .is_none_or(|(id, _)| *id != item.file_id)
+                    })
                     .cloned()
                     .collect()
             })

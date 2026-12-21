@@ -513,11 +513,15 @@ pub async fn codex_model_handler(bot: Bot, state: AppState, message: Message) ->
     }
 
     let page = 0;
-    let selection_message = bot
-        .send_message(message.chat.id, build_model_selection_text(&models, page))
-        .reply_parameters(ReplyParameters::new(message.id))
-        .reply_markup(build_model_selection_keyboard(&models, page))
-        .await?;
+    let selection_message = crate::handlers::picker::send(
+        &bot,
+        &state,
+        &message,
+        &build_model_selection_text(&models, page),
+        None,
+        build_model_selection_keyboard(&models, page),
+    )
+    .await?;
 
     let admin_user_id = message
         .from
@@ -526,6 +530,7 @@ pub async fn codex_model_handler(bot: Bot, state: AppState, message: Message) ->
         .unwrap_or_default();
     let request_id = request_key(message.chat.id, selection_message.id);
     let timeout_bot = bot.clone();
+    let timeout_state = state.clone();
     state.pending_codex_model_requests.insert_with_timeout(
         request_id,
         PendingCodexModelRequest {
@@ -540,6 +545,7 @@ pub async fn codex_model_handler(bot: Bot, state: AppState, message: Message) ->
         },
         Duration::from_secs(crate::config::CONFIG.limits.model_selection_timeout),
         move |pending| async move {
+            crate::handlers::picker::close(&timeout_bot,&timeout_state,ChatId(pending.chat_id),MessageId(pending.selection_message_id as i32)).await;
             expire_codex_selection_message(
                 timeout_bot,
                 pending.chat_id,
@@ -634,11 +640,8 @@ pub async fn codex_reasoning_handler(bot: Bot, state: AppState, message: Message
         record.selected_reasoning_level.as_deref(),
         record.default_reasoning_level.as_deref(),
     );
-    let selection_message = bot
-        .send_message(message.chat.id, text)
-        .reply_parameters(ReplyParameters::new(message.id))
-        .reply_markup(keyboard)
-        .await?;
+    let selection_message =
+        crate::handlers::picker::send(&bot, &state, &message, &text, None, keyboard).await?;
 
     let admin_user_id = message
         .from
@@ -647,6 +650,7 @@ pub async fn codex_reasoning_handler(bot: Bot, state: AppState, message: Message
         .unwrap_or_default();
     let request_id = request_key(message.chat.id, selection_message.id);
     let timeout_bot = bot.clone();
+    let timeout_state = state.clone();
     state.pending_codex_reasoning_requests.insert_with_timeout(
         request_id,
         PendingCodexReasoningRequest {
@@ -660,6 +664,7 @@ pub async fn codex_reasoning_handler(bot: Bot, state: AppState, message: Message
         },
         Duration::from_secs(crate::config::CONFIG.limits.model_selection_timeout),
         move |pending| async move {
+            crate::handlers::picker::close(&timeout_bot,&timeout_state,ChatId(pending.chat_id),MessageId(pending.selection_message_id as i32)).await;
             expire_codex_selection_message(
                 timeout_bot,
                 pending.chat_id,
@@ -781,6 +786,9 @@ pub async fn codex_admin_callback(bot: Bot, state: AppState, query: CallbackQuer
             }
         };
 
+        if !matches!(action, ReasoningAction::Ignore) {
+            crate::handlers::picker::close(&bot, &state, message.chat().id, message.id()).await;
+        }
         match action {
             ReasoningAction::Expired => {
                 bot.edit_message_text(message.chat().id, message.id())
@@ -900,6 +908,12 @@ pub async fn codex_admin_callback(bot: Bot, state: AppState, query: CallbackQuer
         }
     };
 
+    if matches!(
+        action,
+        CallbackAction::Expired | CallbackAction::SelectModel { .. }
+    ) {
+        crate::handlers::picker::close(&bot, &state, message.chat().id, message.id()).await;
+    }
     match action {
         CallbackAction::Expired => {
             bot.edit_message_text(message.chat().id, message.id())
@@ -911,10 +925,15 @@ pub async fn codex_admin_callback(bot: Bot, state: AppState, query: CallbackQuer
         }
         CallbackAction::Ignore => {}
         CallbackAction::ShowPage { text, keyboard } => {
-            bot.edit_message_text(message.chat().id, message.id())
-                .text(text)
-                .reply_markup(keyboard)
-                .await?;
+            crate::handlers::picker::update(
+                &bot,
+                &state,
+                message.chat().id,
+                message.id(),
+                text,
+                keyboard,
+            )
+            .await?;
         }
         CallbackAction::SelectModel {
             model,

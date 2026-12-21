@@ -24,10 +24,11 @@ use crate::llm::transport::retry::is_retryable_status;
 use crate::llm::transport::{
     call_with_retry, read_body_limited, read_json, usage, LlmCall, ProviderError, RetryPolicy,
 };
-use crate::utils::http::get_http_client;
+use crate::utils::http::{get_http_client, get_http_client_no_compression};
 use crate::utils::text::truncate_for_log;
 
 mod response;
+mod stream;
 mod video;
 use response::validate_text_response;
 pub(crate) use response::GeminiTextResponseError;
@@ -829,13 +830,12 @@ async fn call_gemini_api_value_with_timeout(
 ) -> Result<Value> {
     ensure_gemini_api_available()?;
     let url = gemini_generate_content_url(model);
-    let url = url.as_str();
+    let streaming_url =
+        format!("{GEMINI_API_BASE}/v1beta/models/{model}:streamGenerateContent?alt=sse");
     let metadata = json!({
         "system_prompt_label": system_prompt_label.unwrap_or(""),
         "timeout_secs": timeout.as_secs()
     });
-    let call = LlmCall::begin("gemini", model, operation, audit_context, Some(&metadata))
-        .with_redaction(redact_gemini_api_key);
 
     if tracing::enabled!(tracing::Level::DEBUG) {
         let payload_summary = summarize_gemini_payload(payload, system_prompt_label);
@@ -843,25 +843,85 @@ async fn call_gemini_api_value_with_timeout(
     }
 
     let serialized_payload = bytes::Bytes::from(serde_json::to_vec(payload)?);
-    let value = call_with_retry(
-        &call,
-        &GEMINI_RETRY_POLICY,
-        |_| {
-            let body_bytes = serialized_payload.clone();
-            async move {
-                Ok(get_http_client()
-                    .post(url)
-                    .header("x-goog-api-key", CONFIG.gemini.api_key.as_str())
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .timeout(timeout)
-                    .body(body_bytes))
-            }
-        },
-        |_| {},
-        |response| read_json::<Value>(response, "gemini"),
-        usage::from_gemini,
-    )
-    .await?;
+    let call_endpoint = |streaming: bool| {
+        let url = if streaming {
+            streaming_url.as_str()
+        } else {
+            url.as_str()
+        };
+        let serialized_payload = &serialized_payload;
+        let metadata = &metadata;
+        async move {
+            let call = LlmCall::begin("gemini", model, operation, audit_context, Some(metadata))
+                .with_redaction(redact_gemini_api_key);
+            call_with_retry(
+                &call,
+                &GEMINI_RETRY_POLICY,
+                move |_| {
+                    if streaming {
+                        crate::llm::answer_preview::reset();
+                    }
+                    let body_bytes = serialized_payload.clone();
+                    async move {
+                        let client = if streaming {
+                            get_http_client_no_compression()
+                        } else {
+                            get_http_client()
+                        };
+                        let mut request = client
+                            .post(url)
+                            .header("x-goog-api-key", CONFIG.gemini.api_key.as_str())
+                            .header(reqwest::header::CONTENT_TYPE, "application/json")
+                            .timeout(timeout)
+                            .body(body_bytes);
+                        if streaming {
+                            request = request
+                                .header(reqwest::header::ACCEPT, "text/event-stream")
+                                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+                        }
+                        Ok(request)
+                    }
+                },
+                |_| {},
+                move |response| async move {
+                    let streamed = streaming
+                        && crate::llm::transport::sse::content_type_is(
+                            response.headers(),
+                            "text/event-stream",
+                        );
+                    if streamed {
+                        stream::read_gemini_stream(response).await
+                    } else {
+                        read_json::<Value>(response, "gemini").await
+                    }
+                },
+                usage::from_gemini,
+            )
+            .await
+        }
+    };
+    let has_function_tools = payload
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool.get("functionDeclarations").is_some())
+        });
+    // A function-enabled turn may end in a tool call. Keep its transcript on
+    // the existing JSON endpoint and only stream text-only answer turns.
+    let use_stream = crate::llm::answer_preview::enabled() && !has_function_tools;
+    let value = match call_endpoint(use_stream).await {
+        Err(ProviderError::Http {
+            status: StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED,
+            ..
+        }) if use_stream => {
+            debug!("Gemini streaming endpoint rejected the request; trying generateContent");
+            crate::llm::answer_preview::reset();
+            call_endpoint(false).await?
+        }
+        received => received?,
+    };
 
     if tracing::enabled!(tracing::Level::DEBUG) {
         let response_summary = summarize_gemini_response_value(&value);

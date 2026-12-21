@@ -1,6 +1,7 @@
 pub mod access;
 pub mod admin;
 pub mod agent_model_picker;
+pub(crate) mod answer_draft;
 pub mod codex_admin;
 pub mod content;
 pub mod enrichment;
@@ -10,8 +11,10 @@ pub mod image;
 pub mod media;
 pub mod mysong;
 pub mod persona;
+pub(crate) mod picker;
 pub mod qa;
 pub mod responses;
+pub(crate) mod social;
 pub mod tldr;
 pub mod token_stats;
 pub mod video;

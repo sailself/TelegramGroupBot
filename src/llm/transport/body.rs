@@ -111,9 +111,18 @@ pub enum BodyRead {
 /// `Content-Length` over the limit is rejected before any byte is read) and
 /// reporting a stream interruption together with the bytes read so far.
 pub async fn read_body_limited_or_partial(
+    response: reqwest::Response,
+    provider: &str,
+    limit: usize,
+) -> Result<BodyRead, ProviderError> {
+    read_body_with_chunks(response, provider, limit, |_| {}).await
+}
+
+pub(crate) async fn read_body_with_chunks(
     mut response: reqwest::Response,
     provider: &str,
     limit: usize,
+    mut on_chunk: impl FnMut(&[u8]),
 ) -> Result<BodyRead, ProviderError> {
     if response
         .content_length()
@@ -139,6 +148,7 @@ pub async fn read_body_limited_or_partial(
                         limit,
                     });
                 }
+                on_chunk(&chunk);
                 body.extend_from_slice(&chunk);
             }
             Ok(None) => return Ok(BodyRead::Complete(body)),

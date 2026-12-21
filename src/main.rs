@@ -56,6 +56,12 @@ mod command {
         Help,
         #[command(description = "汇总最近 N 条消息（默认 100 条，可用 /tldr 50 指定数量）")]
         Tldr(String),
+        #[command(description = "私下查看从你上次发言以来的群聊重点")]
+        Catchup(String),
+        #[command(description = "回复相册发起图片投票，或根据讨论生成投票草稿")]
+        Vote(String),
+        #[command(description = "根据近期讨论或回复的内容出题，例如 /quiz 3")]
+        Quiz(String),
         #[command(
             description = "回复一条文字/图片/视频/音频消息进行事实核查，支持消息内的 Telegraph/Twitter/YouTube 链接"
         )]
@@ -84,7 +90,7 @@ mod command {
         S(String),
         #[command(description = "用 Gemini 生成/编辑图片，可直接描述或回复图片/贴纸")]
         Img(String),
-        #[command(description = "用 Codex 生成 GIF 动画，可回复静态图片作为参考")]
+        #[command(description = "生成 GIF 动画，或回复实况照片使用 /gif --live 转换")]
         Gif(String),
         #[command(description = "hidden image generation command")]
         Img2(String),
@@ -268,7 +274,12 @@ async fn main() -> HandlerResult {
 
     let handler = dptree::entry()
         .branch(message_handler)
-        .branch(callback_handler);
+        .branch(callback_handler)
+        .branch(Update::filter_poll_answer().endpoint(handlers::social::scores::record))
+        .branch(
+            Update::filter_stopped_message_generation()
+                .endpoint(handlers::answer_draft::stop_message_generation),
+        );
 
     Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![state])
@@ -310,6 +321,24 @@ async fn handle_command(
         Command::Start => handlers::help::start_handler(bot, message).await?,
         Command::Help => handlers::help::help_handler(bot, message).await?,
         Command::Support => handlers::help::support_handler(bot, message).await?,
+        Command::Catchup(arg) => {
+            spawn_logged(
+                "catchup",
+                handlers::social::catchup_handler(bot, state, message, arg),
+            );
+        }
+        Command::Vote(arg) => {
+            spawn_logged(
+                "vote",
+                handlers::social::vote_handler(bot, state, message, arg),
+            );
+        }
+        Command::Quiz(arg) => {
+            spawn_logged(
+                "quiz",
+                handlers::social::quiz_handler(bot, state, message, arg),
+            );
+        }
         Command::Tldr(arg) => {
             spawn_logged(
                 "tldr",
@@ -479,7 +508,57 @@ async fn handle_command(
 }
 
 async fn handle_callback_query(bot: Bot, state: AppState, query: CallbackQuery) -> HandlerResult {
+    if query
+        .data
+        .as_deref()
+        .is_some_and(|d| d.starts_with("picker:"))
+    {
+        spawn_logged(
+            "picker callback",
+            handlers::picker::callback(bot, state, query),
+        );
+    } else {
+        dispatch_selection(bot, state, query);
+    }
+    Ok(())
+}
+
+fn dispatch_selection(bot: Bot, state: AppState, query: CallbackQuery) {
     match query.data.as_deref() {
+        Some("quiz:scores") => {
+            spawn_logged("quiz scores", handlers::social::scores::show(bot, query));
+        }
+        Some(data) if data.starts_with("social_catchup:") => {
+            spawn_logged(
+                "catchup callback",
+                handlers::social::catchup_callback(bot, state, query),
+            );
+        }
+        Some(data) if data.starts_with("report:") => {
+            spawn_logged(
+                "factcheck follow-up",
+                handlers::factcheck::report_callback(bot, state, query),
+            );
+        }
+        Some(data) if data.starts_with("social_vote:") => {
+            spawn_logged(
+                "social_vote callback",
+                handlers::social::vote_callback(bot, state, query),
+            );
+        }
+        Some(data) if data.starts_with("digest:") => {
+            spawn_logged(
+                "digest callback",
+                handlers::tldr::digest_callback(bot, state, query),
+            );
+        }
+        Some(data) if data.starts_with("chatsearch:") => {
+            spawn_logged(
+                "chatsearch callback",
+                handlers::qa::chat_search::search_callback(bot, state, query),
+            );
+        }
+
         Some(data) if data.starts_with(MODEL_CALLBACK_PREFIX) => {
             spawn_logged(
                 "model selection callback",
@@ -516,7 +595,6 @@ async fn handle_callback_query(bot: Bot, state: AppState, query: CallbackQuery) 
         }
         _ => {}
     }
-    Ok(())
 }
 
 async fn handle_media_group(state: AppState, message: Message) -> HandlerResult {

@@ -3018,6 +3018,7 @@ dependencies = [
  "serde_urlencoded",
  "sqlx",
  "teloxide",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -3030,7 +3031,7 @@ dependencies = [
 [[package]]
 name = "teloxide"
 version = "0.29.0"
-source = "git+https://github.com/sailself/teloxidium?rev=c1da33f913299f31cb409c3c057db97ac16afc45#c1da33f913299f31cb409c3c057db97ac16afc45"
+source = "git+https://github.com/sailself/teloxidium?rev=5fbb702f0fdcf5afc910c1c81cd4797bbcf2c1ba#5fbb702f0fdcf5afc910c1c81cd4797bbcf2c1ba"
 dependencies = [
  "aquamarine",
  "bytes",
@@ -3055,7 +3056,7 @@ dependencies = [
 [[package]]
 name = "teloxide-core"
 version = "0.25.0"
-source = "git+https://github.com/sailself/teloxidium?rev=c1da33f913299f31cb409c3c057db97ac16afc45#c1da33f913299f31cb409c3c057db97ac16afc45"
+source = "git+https://github.com/sailself/teloxidium?rev=5fbb702f0fdcf5afc910c1c81cd4797bbcf2c1ba#5fbb702f0fdcf5afc910c1c81cd4797bbcf2c1ba"
 dependencies = [
  "bitflags",
  "bytes",
@@ -3087,7 +3088,7 @@ dependencies = [
 [[package]]
 name = "teloxide-macros"
 version = "0.10.1"
-source = "git+https://github.com/sailself/teloxidium?rev=c1da33f913299f31cb409c3c057db97ac16afc45#c1da33f913299f31cb409c3c057db97ac16afc45"
+source = "git+https://github.com/sailself/teloxidium?rev=5fbb702f0fdcf5afc910c1c81cd4797bbcf2c1ba#5fbb702f0fdcf5afc910c1c81cd4797bbcf2c1ba"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",

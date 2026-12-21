@@ -182,6 +182,13 @@ pub(super) async fn process_timed_out_q_request_with_default_model(
     state: &AppState,
     mut request: PendingQRequest,
 ) {
+    crate::handlers::picker::close(
+        bot,
+        state,
+        ChatId(request.chat_id),
+        MessageId(request.selection_message_id as i32),
+    )
+    .await;
     let mut snapshot = ModelCatalogSnapshot::load();
     let summary = summarize_media_files(&request.enrichment.media_files);
     let mode = request.mode;
@@ -341,6 +348,7 @@ pub async fn model_selection_callback(
         | PendingQRequestCallbackAction::InvalidSelection => return Ok(()),
     };
 
+    crate::handlers::picker::close(&bot, &state, message.chat().id, message.id()).await;
     let model = match QaModel::prepare(&selected_model, &mut snapshot, None).await {
         Ok(model) => model,
         Err(err) => {

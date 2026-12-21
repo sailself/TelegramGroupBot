@@ -182,7 +182,20 @@ fn strip_reasoning_markup(content: &str) -> String {
 }
 
 fn parse_third_party_response(model_config: &ThirdPartyModelConfig, content: &str) -> String {
-    let cleaned = strip_reasoning_markup(content);
+    let cleaned = if crate::llm::answer_preview::requires_answer_text() {
+        if let Some(answer) = private_harmony_answer(content) {
+            answer.to_string()
+        } else if let Some(thought) = content.trim_start().strip_prefix("<think>") {
+            thought
+                .split_once("</think>")
+                .map(|(_, answer)| answer.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            content.to_string()
+        }
+    } else {
+        strip_reasoning_markup(content)
+    };
     if cleaned != content {
         debug!(
             model = %model_config.id,
@@ -191,6 +204,40 @@ fn parse_third_party_response(model_config: &ThirdPartyModelConfig, content: &st
         );
     }
     cleaned
+}
+
+/// Only interpret Harmony sentinels when the response actually opens with an
+/// assistant channel. Code and prose can legitimately mention these tokens.
+fn private_harmony_answer(content: &str) -> Option<&str> {
+    const FINAL_PREFIX: &str = "<|channel|>final";
+    const MESSAGE: &str = "<|message|>";
+    let start = content.trim_start();
+    let channel = start.strip_prefix("<|start|>assistant").unwrap_or(start);
+    if !["<|channel|>analysis", "<|channel|>commentary", FINAL_PREFIX]
+        .iter()
+        .any(|marker| channel.starts_with(marker))
+    {
+        return None;
+    }
+    let answer = channel
+        .rsplit_once(FINAL_PREFIX)
+        .and_then(|(_, rest)| {
+            let (header, body) = rest.split_once(MESSAGE)?;
+            let header = header.trim_start();
+            let valid_header = header.is_empty()
+                || (header.starts_with("<|constrain|>")
+                    && !["<|channel|>", "<|start|>", "<|end|>", "<|return|>"]
+                        .iter()
+                        .any(|marker| header.contains(marker)));
+            valid_header.then_some(body)
+        })
+        .unwrap_or("");
+    let end = ["<|end|>", "<|return|>", "<|start|>"]
+        .iter()
+        .filter_map(|marker| answer.find(marker))
+        .min()
+        .unwrap_or(answer.len());
+    Some(answer[..end].trim())
 }
 
 fn extract_reasoning_text(message: &Value) -> Option<String> {
@@ -233,7 +280,7 @@ fn extract_message_content(message: &Value) -> String {
         .trim()
         .to_string();
 
-    if !content.is_empty() {
+    if !content.is_empty() || crate::llm::answer_preview::requires_answer_text() {
         return content;
     }
 
@@ -1062,6 +1109,11 @@ mod tests {
         let harmony = "<|channel|>analysis<|message|>thinking<|end|><|start|>assistant<|channel|>final<|message|>Answer";
         let config = model(ThirdPartyProvider::Nvidia, "GPT OSS", "openai/gpt-oss-120b");
         assert_eq!(parse_third_party_response(&config, harmony), "Answer");
+
+        let constrained = "<|start|>assistant<|channel|>final <|constrain|>markdown<|message|>## Heading<|return|>";
+        assert_eq!(private_harmony_answer(constrained), Some("## Heading"));
+        let prose = "In Harmony format, `<|message|>` separates the header from the body.";
+        assert_eq!(private_harmony_answer(prose), None);
     }
 
     #[test]

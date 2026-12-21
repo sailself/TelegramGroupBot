@@ -24,7 +24,7 @@ fn filtered_stream(listener: &mut Polling<Bot>) -> BoxStream<'_, Result<Update, 
 }
 
 fn keep_update(result: &Result<Update, RequestError>) -> bool {
-    // InvalidJson includes the entire response body in both Debug and Display.
+    // Keep malformed payloads out of downstream error handlers even with library redaction.
     if matches!(result, Err(RequestError::InvalidJson { .. })) {
         tracing::warn!("Could not decode Telegram polling response");
         return false;

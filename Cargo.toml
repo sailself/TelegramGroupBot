@@ -5,10 +5,11 @@ edition = "2021"
 rust-version = "1.88"
 
 [dependencies]
-tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "fs"] }
+tempfile = "3"
+tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "fs", "io-util", "process"] }
 bytes = "1"
 futures-util = "0.3"
-teloxide = { git = "https://github.com/sailself/teloxidium", rev = "c1da33f913299f31cb409c3c057db97ac16afc45", default-features = false, features = ["macros", "rustls", "ctrlc_handler"] }
+teloxide = { git = "https://github.com/sailself/teloxidium", rev = "5fbb702f0fdcf5afc910c1c81cd4797bbcf2c1ba", default-features = false, features = ["macros", "rustls", "ctrlc_handler"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "stream", "gzip", "brotli", "rustls", "query", "form"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }

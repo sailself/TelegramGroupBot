@@ -38,6 +38,7 @@ use crate::utils::telegram::{
 use crate::utils::text::{escape_html, truncate_with_ellipsis};
 use tracing::{info, warn};
 
+mod live_gif;
 mod selection;
 use selection::*;
 pub use selection::{
@@ -125,7 +126,7 @@ async fn prepare_image_request(
 
     let mut primary_file_ids = Vec::new();
     if let Some(media_group_id) = message.media_group_id() {
-        for item in state.media_group_items(media_group_id) {
+        for item in state.media_group_items(message.chat.id, media_group_id) {
             if seen_file_ids.insert(item.file_id.clone()) {
                 primary_file_ids.push(item.file_id);
             }
@@ -143,7 +144,7 @@ async fn prepare_image_request(
     let mut rich_reply_ids = Vec::new();
     if let Some(reply) = reply {
         if let Some(media_group_id) = reply.media_group_id() {
-            for item in state.media_group_items(media_group_id) {
+            for item in state.media_group_items(message.chat.id, media_group_id) {
                 if seen_file_ids.insert(item.file_id.clone()) {
                     reply_album_ids.push(item.file_id);
                 }
@@ -391,6 +392,23 @@ async fn finalize_image_request(
     resolution: Option<&str>,
     aspect_ratio: Option<&str>,
 ) -> Result<()> {
+    crate::handlers::picker::close(
+        bot,
+        state,
+        ChatId(request.chat_id),
+        MessageId(request.selection_message_id as i32),
+    )
+    .await;
+    let _ = bot
+        .edit_message_text(
+            ChatId(request.chat_id),
+            MessageId(request.selection_message_id as i32),
+        )
+        .text("Preparing your image...")
+        .reply_markup(InlineKeyboardMarkup::new(
+            Vec::<Vec<InlineKeyboardButton>>::new(),
+        ))
+        .await;
     let _heavy_permit = state.acquire_heavy_command_permit().await;
     let audit_context = audit_context_from_id(&state.db, request.llm_invocation_id);
     let selected_model = match request.model {
@@ -743,11 +761,8 @@ async fn enqueue_image_selection(
     initial_model: Option<ImageGenerationModel>,
 ) -> Result<()> {
     let request_key = format!("{}_{}", message.chat.id.0, message.id.0);
-    let selection_message = bot
-        .send_message(message.chat.id, prompt_text)
-        .reply_parameters(ReplyParameters::new(message.id))
-        .reply_markup(keyboard)
-        .await?;
+    let selection_message =
+        crate::handlers::picker::send(bot, state, message, &prompt_text, None, keyboard).await?;
     let pending = PendingImageRequest {
         selection_gate: Default::default(),
         stage,
@@ -782,7 +797,7 @@ async fn enqueue_image_selection(
     Ok(())
 }
 
-/// Generate an animated GIF from a Codex sprite sheet.
+/// Generate a GIF from a Codex sprite sheet or convert a Telegram Live Photo.
 pub async fn gif_handler(
     bot: Bot,
     state: AppState,
@@ -802,6 +817,9 @@ pub async fn gif_handler(
             .unwrap_or_default(),
         "/gif",
     );
+    if let Some(rest) = crate::utils::telegram::strip_flag(&prompt, "live") {
+        return live_gif::handle(&bot, &state, &message, rest).await;
+    }
     if prompt.trim().is_empty() {
         bot.send_message(message.chat.id, "Please provide a prompt: /gif <prompt>")
             .reply_parameters(ReplyParameters::new(message.id))

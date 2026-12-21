@@ -74,6 +74,43 @@ pub(crate) async fn create_command_audit_context(
         .await
 }
 
+/// Attribute a button-triggered call to the reader without copying a bot
+/// answer or the underlying discussion into the invocation record.
+pub(crate) async fn callback_audit(
+    state: &AppState,
+    user: &teloxide::types::User,
+    chat: teloxide::types::ChatId,
+    source: teloxide::types::MessageId,
+    trigger: &str,
+    anchor: Option<i64>,
+) -> Option<LlmAuditContext> {
+    let full_name = user.full_name();
+    let username = if !full_name.trim().is_empty() {
+        full_name
+    } else if let Some(username) = &user.username {
+        username.clone()
+    } else {
+        "Anonymous".to_string()
+    };
+    state
+        .db
+        .insert_llm_invocation(crate::db::models::LlmInvocationInsert {
+            trigger_kind: "callback".into(),
+            trigger_name: trigger.into(),
+            chat_id: chat.0,
+            user_id: i64::try_from(user.id.0).ok(),
+            username: Some(username),
+            message_id: i64::from(source.0),
+            reply_to_message_id: anchor,
+            message_text: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .map(|id| LlmAuditContext::new(state.db.clone(), id))
+        .inspect_err(|error| warn!("Could not record {trigger} callback: {error}"))
+        .ok()
+}
+
 fn json_text(value: Option<&Value>) -> String {
     value
         .map(|value| value.to_string())

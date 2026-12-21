@@ -31,6 +31,20 @@ pub(super) fn generate_session_id() -> String {
     format!("tg-codex-{now}-{counter}")
 }
 
+pub(super) fn responses_payload_tools(payload: &Value) -> Option<&[Value]> {
+    payload
+        .get("tools")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            payload
+                .pointer("/input/0")
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+                .and_then(|item| item.get("tools"))
+                .and_then(Value::as_array)
+        })
+        .map(Vec::as_slice)
+}
+
 pub(super) fn summarize_responses_payload(payload: &Value) -> String {
     let model = payload
         .get("model")
@@ -43,15 +57,7 @@ pub(super) fn summarize_responses_payload(payload: &Value) -> String {
         .unwrap_or(0);
     let input_images = count_input_content_type(payload, "input_image");
     let input_audios = count_input_content_type(payload, "input_audio");
-    let tools = payload.get("tools").and_then(Value::as_array).or_else(|| {
-        payload
-            .get("input")
-            .and_then(Value::as_array)
-            .and_then(|items| items.first())
-            .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
-            .and_then(|item| item.get("tools"))
-            .and_then(Value::as_array)
-    });
+    let tools = responses_payload_tools(payload);
     let tool_names = tools
         .map(|tools| {
             tools

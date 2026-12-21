@@ -13,8 +13,11 @@ A Rust rewrite of TelegramGroupHelperBot focused on performance and lower resour
 - Writes structured JSON logs to `logs/bot.jsonl` and `logs/timing.jsonl`.
 
 ## Commands
-- `/tldr` - Summarize recent chat history in the thread.
-- `/factcheck` - Fact-check a statement (text or reply).
+- `/tldr [N]` - Summarize recent stored chat history or reply to start at that message. Topic, decision and open-question buttons appear when the model supplies matching source IDs. Tap to privately inspect excerpts and original messages. The requester can draft a poll for confirmation or summarize an earlier window or new messages privately, up to 100 at a time. Reply with `/q` to ask about the summary.
+- `/catchup` - Private group digest since your last stored activity. This uses your last message as a proxy for where you left off. It scans up to 400 missed messages and selects up to 32, prioritizing direct replies and mentions. On groups where direct private delivery is unavailable, tap the requester-only button. The digest is never published to the group as a fallback.
+- `/vote Which photo should we use?` - Reply to a cached album of at least two photos to publish an anonymous visual poll immediately. Without an album, `/vote [direction]` drafts an anonymous poll from recent discussion or replied text. Only the requester can confirm publication.
+- `/quiz [1–5] [instructions]` - Post native anonymous quiz polls with explanations. Defaults to three questions. Reply to text, a photo, a supported Telegraph article or X post, or use recent discussion. The bot checks for a matching text excerpt or a supplied photo. Generated answers can still be wrong. Use `/quiz --ranked 3` to opt into public votes and a **Leaderboard** button showing the five highest scores. Ranked scores are held in memory for up to 30 minutes or until restart or eviction (64 active boards, 2,000 players each).
+- `/factcheck` - Fact-check a statement (text or reply). Manually select a sentence when replying to focus the check. An explicit claim in the command takes precedence. Buttons provide private rechecking, explanation and additional sources using the written report and configured default text model.
 - When Gemini and a ready Codex model can both serve a `/tldr` or `/factcheck` request, the bot first asks the sender to pick one (default model first). Without an answer within `MODEL_SELECTION_TIMEOUT`, it runs on `DEFAULT_TEXT_MODEL`. Requests Codex cannot serve (such as video, audio, or documents it does not support) skip the picker.
 - `/q` - Ask a question (uses model selection when third-party models are configured). For a question with a YouTube link, the picker lists Gemini first when it is enabled, because only Gemini watches the video. Other models receive the link as text. Without an answer within `MODEL_SELECTION_TIMEOUT`, the question runs on `DEFAULT_TEXT_MODEL`. For an attached or directly replied-to video, automatic routing uses a compatible configured default, then Gemini when available, then the first ready third-party model that supports the request.
 - `/qc` - Ask about this chat through independently routed recall, analytics whose results are exact only for the normalized query over eligible stored-text rows, or LLM-assisted topic discovery.
@@ -23,7 +26,8 @@ A Rust rewrite of TelegramGroupHelperBot focused on performance and lower resour
 - `/burn_baby_burn` - Show how many tokens you have used in the current chat.
 - `/token_devourers [n]` - Show the top token consumers in the current group chat.
 - `/token_stats [model|user]` - Show bot-wide token usage totals (admin-only).
-- `/s` - Search this chat with a tool-capable model and return relevant message links.
+- `/s` - Search this chat with a tool-capable model. The requester can page through results and readers can inspect nearby messages privately, summarize a discussion, or find similar messages by keyword. `/qc` filters unverifiable Telegram message destinations against the IDs retrieved for the answer.
+- `/gif --live` - Reply to a Live Photo or put the command in its caption to convert the motion locally without a model call. Requires FFmpeg on PATH (included in the Docker image). Accepts up to 12 MiB and renders up to six seconds at 12 fps, 480 pixels on the longest side, with an 8 MiB output cap.
 - `/gif <prompt>` - Generate a looping GIF from a Codex-generated sprite sheet; reply to a static PNG, JPEG, or WebP image or use a photo caption for a reference. Animated references, video, stickers, and media groups are rejected; send or reply to individual images separately. GIFs are delivered to Telegram and are not uploaded to cwd.pw.
 - `/img` - Generate or edit an image with the configured default image model, or choose Gemini/Codex when Codex is enabled.
 - `/image` - Generate an image with selectable Gemini resolution/aspect ratio or Codex image size; timeout uses the configured default image model.
@@ -41,6 +45,15 @@ A Rust rewrite of TelegramGroupHelperBot focused on performance and lower resour
 - `/codexusage` - Show the current ChatGPT Codex plan and usage windows, and bring the Codex quota hold in line with them (whitelisted users in private chats only).
 - `/support` - Show support message and link.
 - `/help` - Show command help.
+
+### Telegram interactions
+
+- For supported group pickers, tap **Choose settings** to open a requester-only keyboard. The regular progress message becomes the result. Private chats use ordinary keyboards. If Telegram rejects a settings overlay, an owner-checked ordinary keyboard is used. Existing selection deadlines still apply.
+- A manually quoted passage focuses `/q` and `/qq`. Only the direct reply supplies reply media and links. Attached or directly replied Live Photos use their motion clip for video-capable Q&A, fact-checking and `/vid`. Image editing uses the still.
+- Structured or long answers try Telegram rich messages first, including headings, tables, code, math and expandable quotes. The existing HTML, plain text and Telegraph overflow paths remain available. Private panels never fall back to Telegraph.
+- In private chats, `/q` and `/qq` use temporary drafts with Stop when supported. Eligible Gemini and Responses/Codex calls preview answer text incrementally. Other calls may show only a waiting indicator until completion. Stop cancels local generation and delivery. Providers may still charge for work already started.
+- Digest, search and fact-check controls use bounded in-memory caches (up to 128 entries per cache, 30 minutes, cleared on restart). Old buttons may expire. Privacy-sensitive controls require ephemeral-message support.
+- Polls require permission to send polls. In groups the bot must be able to verify the requester's membership and poll permissions. Polls stop on uncertain delivery to avoid duplicates. Add `catchup`, `quiz` and `vote` to `ACCESS_CONTROLLED_COMMANDS` if they should require the whitelist.
 
 ## Project layout
 - `src/main.rs` - Bot entry point and dispatcher wiring.

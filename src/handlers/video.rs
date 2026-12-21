@@ -176,6 +176,13 @@ fn message_vid_input(message: &Message) -> Result<Option<VidInput>, &'static str
         }))
     };
 
+    if let Some(live) = message.live_photo() {
+        return input(
+            &live.file_id,
+            MediaKind::Video,
+            live.mime_type.as_ref().map(|m| m.essence_str()),
+        );
+    }
     if let Some(photo) = message.photo().and_then(|sizes| sizes.last()) {
         return input(&photo.file.id, MediaKind::Image, None);
     }
@@ -251,23 +258,39 @@ fn vid_inputs(
             }
             continue;
         }
-        let own = message_vid_input(source)?;
+        let mut own = message_vid_input(source)?;
         let album = source
             .media_group_id()
             .map(&album_photos)
             .unwrap_or_default();
-        // A captioned album item is dispatched as the command and never
-        // cached, so it leads; a cached one keeps its place in the album.
-        if let Some(own) = own {
-            if !album.iter().any(|item| item.file_id == own.file_id) {
-                add(own);
+        // A cached Live Photo has separate motion and still IDs. Substitute
+        // at that message's position instead of prepending the motion.
+        if let Some(input) = &own {
+            if !album
+                .iter()
+                .any(|item| item.message_id == source.id || item.file_id == input.file_id)
+            {
+                add(own.take().unwrap());
             }
         }
         for item in album {
-            add(VidInput {
-                file_id: item.file_id,
-                kind: MediaKind::Image,
-                mime_type: None,
+            if item.message_id == source.id {
+                if let Some(input) = own.take() {
+                    add(input);
+                    continue;
+                }
+            }
+            add(match item.motion {
+                Some((file_id, mime_type)) => VidInput {
+                    file_id,
+                    kind: MediaKind::Video,
+                    mime_type,
+                },
+                None => VidInput {
+                    file_id: item.file_id,
+                    kind: MediaKind::Image,
+                    mime_type: None,
+                },
             });
         }
     }
@@ -378,8 +401,10 @@ pub async fn vid_handler(
                 start_chat_action_heartbeat(bot.clone(), message.chat.id, ChatAction::Typing);
             // Read the album cache only now: the siblings of a captioned
             // album item are separate updates that land just after it.
-            let inputs = vid_inputs(&message, &rich, |album| state.media_group_items(album))
-                .map_err(|reason| VideoGenerationError(reason.to_string()))?;
+            let inputs = vid_inputs(&message, &rich, |album| {
+                state.album_inputs(message.chat.id, album)
+            })
+            .map_err(|reason| VideoGenerationError(reason.to_string()))?;
             let count = |kind| inputs.iter().filter(|input| input.kind == kind).count();
             check_video_input_counts(count(MediaKind::Image), count(MediaKind::Video))?;
             let (media, prompt) = tokio::join!(
@@ -466,6 +491,7 @@ fn vid2_images(
                 // Use the command/reply's rendition for its album item.
                 items.retain(|item| item.message_id != source.id);
                 items.push(MediaGroupItem {
+                    motion: None,
                     message_id: source.id,
                     file_id: image,
                     is_document: source.document().is_some(),
@@ -632,7 +658,7 @@ pub async fn vid2_handler(
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     let images = match vid2_images(&message, rich.reply.as_deref(), |album| {
-        state.album_images(album, true)
+        state.album_images(message.chat.id, album, true)
     }) {
         Ok(images) => images,
         Err(detail) => {
@@ -818,6 +844,7 @@ mod tests {
             "media_group_id": "album",
         }));
         let item = |id, file: &str, is_document| MediaGroupItem {
+            motion: None,
             message_id: MessageId(id),
             file_id: FileId(file.into()),
             is_document,
@@ -935,6 +962,52 @@ mod tests {
         message(
             json!({"sticker":{"file_id":id,"file_unique_id":id,"type":"regular","width":512,"height":512,"is_animated":animated,"is_video":video}}),
         )
+    }
+
+    #[test]
+    fn live_photo_motion_wins_over_its_still_and_album_copy() {
+        let msg = message(
+            json!({"live_photo":video("motion"),"photo":[photo("still",99)],"media_group_id":"a"}),
+        );
+        assert!(msg.photo().is_some());
+        let inputs = vid_inputs(&msg, &RichUpdate::default(), |_| {
+            vec![MediaGroupItem {
+                motion: None,
+                message_id: msg.id,
+                file_id: FileId("still".into()),
+                is_document: false,
+            }]
+        })
+        .unwrap();
+        assert_eq!(
+            inputs,
+            vec![vid_input("motion", MediaKind::Video, Some("video/mp4"))]
+        );
+    }
+
+    #[test]
+    fn live_album_uses_motion_and_keeps_selected_item_in_position() {
+        let msg = message(
+            json!({"live_photo":video("motion"),"photo":[photo("still",99)],"media_group_id":"a"}),
+        );
+        let inputs = vid_inputs(&msg, &RichUpdate::default(), |_| {
+            [
+                (41, "first", "first-motion"),
+                (42, "still", "motion"),
+                (43, "last", "last-motion"),
+            ]
+            .into_iter()
+            .map(|(id, still, video)| MediaGroupItem {
+                message_id: MessageId(id),
+                file_id: FileId(still.into()),
+                motion: Some((FileId(video.into()), None)),
+                is_document: false,
+            })
+            .collect()
+        })
+        .unwrap();
+        assert_eq!(ids(&inputs), ["first-motion", "motion", "last-motion"]);
+        assert!(inputs.iter().all(|input| input.kind == MediaKind::Video));
     }
 
     fn no_albums(_: &MediaGroupId) -> Vec<MediaGroupItem> {
@@ -1158,6 +1231,7 @@ mod tests {
                 .into_iter()
                 .zip([43, 44])
                 .map(|(id, message_id)| MediaGroupItem {
+                    motion: None,
                     message_id: MessageId(message_id),
                     file_id: FileId(id.to_string()),
                     is_document: false,

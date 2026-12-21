@@ -2,7 +2,8 @@ use std::fmt::Write as _;
 
 use anyhow::Result;
 use teloxide::prelude::*;
-use teloxide::types::{MessageId, ParseMode};
+use teloxide::types::{InlineKeyboardMarkup, MessageId, ParseMode, ReplyParameters, ThreadId};
+use teloxide::{ApiError, RequestError};
 use tracing::{error, warn};
 
 use crate::config::CONFIG;
@@ -12,8 +13,11 @@ use crate::db::search::derive_search_provenance;
 use crate::handlers::content::create_telegraph_answer;
 use crate::state::AppState;
 use crate::utils::markdown::{markdown_to_plain_text, markdown_to_telegram_html};
-use crate::utils::telegram::retry_telegram;
+use crate::utils::telegram::{retry_after_only, retry_telegram};
 use crate::utils::text::{push_escaped_html, truncate_to_chars};
+
+pub(crate) mod interactive;
+mod rich;
 
 /// Edit a message, retrying only transient Telegram failures. Permanent
 /// rejections (bad markup, unmodified text) surface immediately so callers
@@ -24,18 +28,23 @@ async fn edit_text_with_retry(
     message_id: MessageId,
     text: &str,
     parse_mode: Option<ParseMode>,
+    keyboard: Option<&InlineKeyboardMarkup>,
 ) -> Result<()> {
-    retry_telegram("edit_message_text", || {
+    let result = retry_telegram("edit_message_text", || {
         let request = bot
             .edit_message_text(chat_id, message_id)
             .text(text.to_string());
+        let request = match keyboard {
+            Some(keyboard) => request.reply_markup(keyboard.clone()),
+            None => request,
+        };
         match parse_mode {
             Some(mode) => request.parse_mode(mode),
             None => request,
         }
     })
-    .await?;
-    Ok(())
+    .await;
+    accept_unchanged(result)
 }
 
 /// Original content, formatted only at the destination.
@@ -129,29 +138,165 @@ pub async fn send_response(
     response: &ResponseContent,
     title: &str,
 ) -> Result<()> {
-    deliver_response(response, CONFIG.telegram.max_length,
+    send_response_with_keyboard(bot, chat_id, message_id, response, title, None).await
+}
+
+pub(crate) async fn send_response_with_keyboard(
+    bot: &Bot,
+    chat_id: ChatId,
+    message_id: MessageId,
+    response: &ResponseContent,
+    title: &str,
+    keyboard: Option<&InlineKeyboardMarkup>,
+) -> Result<()> {
+    let max_chars = CONFIG.telegram.max_length;
+    let overflow = needs_overflow_delivery(&response.plain_text(false), max_chars);
+    if let Some(rich) = rich::render(response, overflow) {
+        let result = retry_telegram("edit_message_text", || {
+            let request = bot
+                .edit_message_text(chat_id, message_id)
+                .rich_message(rich.clone());
+            match keyboard {
+                Some(keyboard) => request.reply_markup(keyboard.clone()),
+                None => request,
+            }
+        })
+        .await;
+        match result {
+            Ok(_) | Err(RequestError::Api(ApiError::MessageNotModified)) => return Ok(()),
+            // Rendering support varies with Bot API version. Legacy delivery
+            // remains available after a rejected rich-message edit.
+            Err(error) if rich_format_rejected(&error) => {
+                warn!("Rich response edit format was rejected: {error}");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    deliver_response(
+        response,
+        max_chars,
+        overflow,
         |markdown, label, notice| async move {
             create_telegraph_answer(title, &markdown, label.as_deref(), notice.as_deref()).await
         },
-        |text, mode| async move { edit_text_with_retry(bot, chat_id, message_id, &text, mode).await },
-    ).await
+        |text, mode| async move {
+            edit_text_with_retry(bot, chat_id, message_id, &text, mode, keyboard).await
+        },
+    )
+    .await
+}
+
+/// Finalize a draft with a real reply, preserving the source topic and
+/// returning the confirmed message ID for reply history.
+pub(crate) async fn send_new_response(
+    bot: &Bot,
+    chat_id: ChatId,
+    reply_to: MessageId,
+    thread_id: Option<ThreadId>,
+    response: &ResponseContent,
+    title: &str,
+) -> Result<MessageId> {
+    let reply = ReplyParameters::new(reply_to).allow_sending_without_reply();
+    let max_chars = CONFIG.telegram.max_length;
+    let overflow = needs_overflow_delivery(&response.plain_text(false), max_chars);
+    if let Some(rich) = rich::render(response, overflow) {
+        let result = retry_after_only("send_rich_message", || {
+            let request = bot
+                .send_rich_message(chat_id, rich.clone())
+                .reply_parameters(reply.clone());
+            match thread_id {
+                Some(thread) => request.message_thread_id(thread),
+                None => request,
+            }
+        })
+        .await;
+        match result {
+            Ok(message) => return Ok(message.id),
+            Err(error) if rich_format_rejected(&error) => {
+                warn!("Rich response send was rejected: {error}");
+            }
+            // Telegram may already have created the reply after a network
+            // or decode failure. Avoid creating a second message.
+            Err(error) => return Err(error.into()),
+        }
+    }
+    deliver_response(
+        response,
+        max_chars,
+        overflow,
+        |markdown, label, notice| async move {
+            create_telegraph_answer(title, &markdown, label.as_deref(), notice.as_deref()).await
+        },
+        |text, mode| {
+            let reply = reply.clone();
+            async move {
+                let sent = retry_after_only("send_message", || {
+                    let request = bot
+                        .send_message(chat_id, text.clone())
+                        .reply_parameters(reply.clone());
+                    let request = match thread_id {
+                        Some(thread) => request.message_thread_id(thread),
+                        None => request,
+                    };
+                    match mode {
+                        Some(mode) => request.parse_mode(mode),
+                        None => request,
+                    }
+                })
+                .await?;
+                Ok(sent.id)
+            }
+        },
+    )
+    .await
+}
+
+fn format_rejected(error: &RequestError) -> bool {
+    matches!(
+        error,
+        RequestError::Api(
+            ApiError::CantParseEntities(_)
+                | ApiError::CantParseUrl
+                | ApiError::MessageIsTooLong
+                | ApiError::EditedMessageIsTooLong
+        )
+    )
+}
+
+fn rich_format_rejected(error: &RequestError) -> bool {
+    format_rejected(error)
+        || matches!(error, RequestError::Api(ApiError::MessageTextIsEmpty))
+        || matches!(error, RequestError::Api(ApiError::Unknown(description))
+            if matches!(description.as_str(),
+                "Bad Request: rich messages are unavailable" |
+                "Bad Request: rich messages are not supported" |
+                "Bad Request: rich message is too long" |
+                "Method Not Found"
+            ) || description.starts_with("Bad Request: can't parse rich message"))
+}
+
+fn accept_unchanged<T>(result: Result<T, RequestError>) -> Result<()> {
+    match result {
+        Ok(_) | Err(RequestError::Api(ApiError::MessageNotModified)) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Delivery policy is shared by real Telegram/Telegraph I/O and local tests.
-async fn deliver_response<P, PF, E, EF>(
+async fn deliver_response<P, PF, E, EF, T>(
     response: &ResponseContent,
     max_chars: usize,
+    overflow: bool,
     publish: P,
     mut edit: E,
-) -> Result<()>
+) -> Result<T>
 where
     P: FnOnce(String, Option<String>, Option<String>) -> PF,
     PF: std::future::Future<Output = Option<String>>,
     E: FnMut(String, Option<ParseMode>) -> EF,
-    EF: std::future::Future<Output = Result<()>>,
+    EF: std::future::Future<Output = Result<T>>,
 {
-    let visible = response.plain_text(false);
-    if needs_overflow_delivery(&visible, max_chars) {
+    let try_publish = |publish: P, mut edit: E| async move {
         if let Some(url) = publish(
             response.markdown.clone(),
             response.model_label.clone(),
@@ -167,25 +312,49 @@ where
             link.push_str("I have too much to say. <a href=\"");
             push_escaped_html(&mut link, &url);
             link.push_str("\">View it here</a>");
-            edit(link, Some(ParseMode::Html)).await?;
-        } else {
-            edit(
-                overflow_fallback_text(&response.plain_text(true), max_chars),
-                None,
-            )
-            .await?;
+            match edit(link, Some(ParseMode::Html)).await {
+                Ok(value) => return Ok(value),
+                Err(error)
+                    if error
+                        .downcast_ref::<RequestError>()
+                        .is_some_and(format_rejected) => {}
+                Err(error) => return Err(error),
+            }
         }
-        return Ok(());
-    }
-    if let Err(error) = edit(response.html(), Some(ParseMode::Html)).await {
-        warn!("Failed to send formatted response: {error}");
         edit(
             overflow_fallback_text(&response.plain_text(true), max_chars),
             None,
         )
-        .await?;
+        .await
+    };
+    if overflow {
+        return try_publish(publish, edit).await;
     }
-    Ok(())
+    let format_error = match edit(response.html(), Some(ParseMode::Html)).await {
+        Ok(value) => return Ok(value),
+        Err(error)
+            if error
+                .downcast_ref::<RequestError>()
+                .is_some_and(format_rejected) =>
+        {
+            error
+        }
+        Err(error) => return Err(error),
+    };
+    warn!("Telegram response format was rejected: {format_error}");
+    if matches!(
+        format_error.downcast_ref::<RequestError>(),
+        Some(RequestError::Api(
+            ApiError::MessageIsTooLong | ApiError::EditedMessageIsTooLong
+        ))
+    ) {
+        return try_publish(publish, edit).await;
+    }
+    edit(
+        overflow_fallback_text(&response.plain_text(true), max_chars),
+        None,
+    )
+    .await
 }
 
 fn incoming_message_insert(message: &Message) -> MessageInsert {
@@ -333,6 +502,94 @@ mod content_tests {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+    use crate::test_support::{response_with_status, ExpectedRequest, TestServer};
+
+    fn telegram(method: &str, status: u16, body: &[u8]) -> ExpectedRequest {
+        ExpectedRequest::new(
+            "POST",
+            &format!("/bot123:test/{method}"),
+            response_with_status(status, body.to_vec()),
+        )
+    }
+
+    #[tokio::test]
+    async fn rejected_rich_edit_falls_back_to_html_with_the_same_keyboard() {
+        use teloxide::types::InlineKeyboardButton;
+
+        let server = TestServer::new(vec![
+            telegram("EditMessageText", 400, br#"{"ok":false,"error_code":400,"description":"Bad Request: rich messages are unavailable"}"#)
+                .with_body_fragment(b"rich_message")
+                .with_body_fragment(b"<h2>Heading</h2>")
+                .with_body_fragment(b"digest:t"),
+            telegram("EditMessageText", 200, br#"{"ok":true,"result":{"message_id":11,"date":100,"chat":{"id":-23,"type":"group","title":"Group"},"text":"Heading"}}"#)
+                .with_body_fragment(b"<b>Heading</b>")
+                .with_body_fragment(b"digest:t"),
+        ]);
+        let bot = Bot::new("123:test").set_api_url(server.base_url());
+        let keyboard =
+            InlineKeyboardMarkup::new([[InlineKeyboardButton::callback("Topics", "digest:t")]]);
+        send_response_with_keyboard(
+            &bot,
+            ChatId(-23),
+            MessageId(11),
+            &ResponseContent::new("## Heading"),
+            "Answer",
+            Some(&keyboard),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_html_send_result_does_not_send_a_second_reply() {
+        let server = TestServer::new(vec![telegram("SendMessage", 200, b"response body missing")
+            .with_body_fragment(br#""message_thread_id":5"#)
+            .with_body_fragment(br#""reply_parameters":{"message_id":8"#)]);
+        let bot = Bot::new("123:test").set_api_url(server.base_url());
+        let error = send_new_response(
+            &bot,
+            ChatId(-23),
+            MessageId(8),
+            Some(ThreadId(MessageId(5))),
+            &ResponseContent::new("**Answer**"),
+            "Answer",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<RequestError>(),
+            Some(RequestError::InvalidJson { .. })
+        ));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_rich_send_failure_does_not_send_a_second_reply() {
+        let server = TestServer::new(vec![telegram(
+            "SendRichMessage",
+            500,
+            br#"{"ok":false,"error_code":500,"description":"Internal Server Error"}"#,
+        )
+        .with_body_fragment(b"<h2>Heading</h2>")]);
+        let bot = Bot::new("123:test").set_api_url(server.base_url());
+        let error = send_new_response(
+            &bot,
+            ChatId(-23),
+            MessageId(8),
+            None,
+            &ResponseContent::new("## Heading"),
+            "Answer",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<RequestError>(),
+            Some(RequestError::Api(ApiError::Unknown(_)))
+        ));
+        server.join().unwrap();
+    }
+
     #[tokio::test]
     async fn overflow_publishes_markdown_and_sends_a_link() {
         let content = ResponseContent::new("**bold** [source](https://example.com)\n".repeat(23))
@@ -341,6 +598,7 @@ mod delivery_tests {
         deliver_response(
             &content,
             4000,
+            true,
             |markdown, _, notice| async move {
                 assert!(markdown.contains("**bold**"));
                 assert!(!markdown.contains("<b>"));
@@ -365,12 +623,16 @@ mod delivery_tests {
         deliver_response(
             &ResponseContent::new("**bold** [source](https://example.com)"),
             4000,
+            false,
             |_, _, _| async { panic!("short answer should not publish") },
             |text, mode| {
                 sent.push((text, mode));
                 async move {
                     if mode.is_some() {
-                        Err(anyhow::anyhow!("bad markup"))
+                        Err(
+                            RequestError::Api(ApiError::CantParseEntities("bad markup".into()))
+                                .into(),
+                        )
                     } else {
                         Ok(())
                     }
@@ -391,6 +653,7 @@ mod delivery_tests {
             &ResponseContent::new(format!("**{}**", "好".repeat(400)))
                 .with_notice(Some("Missing *media* & text".into())),
             100,
+            true,
             |_, _, _| async { None },
             |text, mode| {
                 sent.push((text, mode));
@@ -404,6 +667,67 @@ mod delivery_tests {
         assert!(sent[0].0.starts_with("Missing *media* & text\n\n"));
         assert!(!sent[0].0.contains("<b>"));
         assert_eq!(sent[0].1, None);
+    }
+
+    #[tokio::test]
+    async fn unrelated_delivery_failure_never_publishes_the_answer() {
+        for expected in [
+            ApiError::InvalidToken,
+            ApiError::ChatNotFound,
+            ApiError::MessageToEditNotFound,
+            ApiError::MessageCantBeEdited,
+            ApiError::Unknown("Internal Server Error".into()),
+        ] {
+            let expected = RequestError::Api(expected);
+            let mut sends = 0;
+            let error = deliver_response(
+                &ResponseContent::new("private context"),
+                4000,
+                false,
+                |_, _, _| async { panic!("response must not be uploaded") },
+                |_, _| {
+                    sends += 1;
+                    let error = expected.clone();
+                    async { Err::<(), _>(error.into()) }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected.to_string());
+            assert_eq!(sends, 1);
+        }
+
+        // Overflowing rich messages return immediately on non-format API errors
+        // without falling through to deliver_response / Telegraph.
+        for (status, description) in [
+            (400, "Bad Request: chat not found"),
+            (400, "Bad Request: message to edit not found"),
+            (500, "Internal Server Error"),
+        ] {
+            let body = serde_json::json!({
+                "ok": false,
+                "error_code": status,
+                "description": description,
+            });
+            let server = TestServer::new(vec![telegram(
+                "EditMessageText",
+                status,
+                &serde_json::to_vec(&body).unwrap(),
+            )]);
+            let bot = Bot::new("123:test").set_api_url(server.base_url());
+            let err = send_response_with_keyboard(
+                &bot,
+                ChatId(-23),
+                MessageId(11),
+                &ResponseContent::new("line\n".repeat(30)),
+                "Answer",
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.downcast_ref::<RequestError>().is_some());
+            server.join().unwrap();
+        }
     }
 }
 

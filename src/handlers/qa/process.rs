@@ -9,8 +9,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use tracing::{error, info, warn};
 
 use crate::config::{ThirdPartyProvider, CONFIG};
+use crate::handlers::answer_draft::{run_private_generation, Generation};
 use crate::handlers::enrichment::{render_sources, EnrichmentBudget};
-use crate::handlers::responses::{send_response, ResponseContent};
+use crate::handlers::responses::{send_new_response, send_response, ResponseContent};
 use crate::llm::audit::{audit_context_from_id, LlmAuditContext};
 use crate::llm::media::{summarize_media_files, MediaFile, MediaSummary};
 use crate::llm::tool_runtime::ToolRuntime;
@@ -20,10 +21,13 @@ use crate::llm::{
 };
 use crate::state::{AppState, PendingQRequest, QaCommandMode};
 use crate::utils::progress::ProgressReporter;
-use crate::utils::telegram::start_chat_action_heartbeat;
+use crate::utils::telegram::{
+    edit_message_text_with_retry, retry_after_only, start_chat_action_heartbeat,
+    terminal_error_message, AnswerDeliveryError,
+};
 
 use super::chat_search::{
-    chat_search_rebuilding_message, process_chat_search_request, warn_on_unverified_chat_links,
+    chat_search_rebuilding_message, process_chat_search_request, sanitize_chat_citations,
 };
 use super::model_resolution::{ModelCatalogSnapshot, QaModel};
 use super::prompt::{
@@ -537,41 +541,6 @@ pub(super) fn answer_message_insert(
     )
 }
 
-/// Render the answer into the message the user is already looking at, naming
-/// the model that produced it.
-async fn send_qa_answer(
-    bot: &Bot,
-    request: &PendingQRequest,
-    model: &QaModel,
-    snapshot: &ModelCatalogSnapshot,
-    response: String,
-    gemini_model_used: Option<&str>,
-    quick_search_attempted: bool,
-) -> Result<()> {
-    let response_text = append_quick_search_footer(response, request.mode, quick_search_attempted);
-    let mut content = ResponseContent::new(response_text);
-    if !model.model_id().is_empty() {
-        content = content.with_model(model.result_display_name(
-            snapshot,
-            request.mode,
-            gemini_model_used,
-        ));
-    }
-
-    send_response(
-        bot,
-        ChatId(request.chat_id),
-        MessageId(request.selection_message_id as i32),
-        &content,
-        if request.mode == QaCommandMode::ChatContext {
-            "Answer about Chat"
-        } else {
-            "Answer to Your Question"
-        },
-    )
-    .await
-}
-
 /// Point a request at the model standing in for Codex. Its YouTube inputs were
 /// settled for Codex, which reads the links as text; `gemini_youtube` is the
 /// copy saved before that, so a Gemini stand-in still gets them as video.
@@ -634,70 +603,133 @@ pub(super) async fn process_request(
                 return Ok(());
             }
 
-            let _chat_action = start_chat_action_heartbeat(
-                bot.clone(),
-                ChatId(request.chat_id),
-                ChatAction::Typing,
-            );
-
-            let error = match answer_request(
-                bot,
-                state,
-                &request,
-                model,
-                snapshot,
-                audit_context.as_ref(),
-            )
-            .await
-            {
-                Ok(()) => return Ok(()),
-                Err(error) => error,
-            };
-            // Codex refused the request for a spent usage window: answer it on the
-            // model standing in for Codex rather than failing it.
-            let summary = summarize_media_files(&request.enrichment.media_files);
-            let capabilities = crate::llm::text_model::ModelRequestCapabilities::from_media(
-                &summary,
-                request.mode.requires_custom_tools(),
-            );
-            let Some(stand_in) = model.quota_stand_in(&error, capabilities).await else {
-                return Err(error);
-            };
-            retarget_request(&mut request, gemini_youtube, &stand_in.model);
-            let stand_in_name = stand_in
-                .model
-                .display_name(&stand_in.snapshot, request.mode);
-            warn!("Codex usage limit reached; rerunning the QA request on {stand_in_name}");
-            let _ = bot
-                .edit_message_text(
-                    ChatId(request.chat_id),
-                    MessageId(request.selection_message_id as i32),
+            let chat_id = ChatId(request.chat_id);
+            let status_id = MessageId(request.selection_message_id as i32);
+            let thread_id = request.message_thread_id;
+            let use_draft = request.is_private
+                && matches!(request.mode, QaCommandMode::Standard | QaCommandMode::Quick);
+            let _chat_action = (!use_draft)
+                .then(|| start_chat_action_heartbeat(bot.clone(), chat_id, ChatAction::Typing));
+            let generate = async {
+                let error = match generate_answer(
+                    bot,
+                    state,
+                    &request,
+                    model,
+                    snapshot,
+                    audit_context.as_ref(),
                 )
-                .text(stand_in.status_text(&stand_in_name))
-                .await;
-            answer_request(
-                bot,
-                state,
-                &request,
-                &stand_in.model,
-                &stand_in.snapshot,
-                audit_context.as_ref(),
-            )
-            .await
+                .await
+                {
+                    Ok(answer) => return Ok((answer, None)),
+                    Err(error) => error,
+                };
+                let summary = summarize_media_files(&request.enrichment.media_files);
+                let capabilities = crate::llm::text_model::ModelRequestCapabilities::from_media(
+                    &summary,
+                    request.mode.requires_custom_tools(),
+                );
+                let Some(stand_in) = model.quota_stand_in(&error, capabilities).await else {
+                    return Err(error);
+                };
+                retarget_request(&mut request, gemini_youtube, &stand_in.model);
+                let stand_in_name = stand_in
+                    .model
+                    .display_name(&stand_in.snapshot, request.mode);
+                warn!("Codex usage limit reached; rerunning the QA request on {stand_in_name}");
+                let _ = bot
+                    .edit_message_text(chat_id, status_id)
+                    .text(stand_in.status_text(&stand_in_name))
+                    .await;
+                let answer = generate_answer(
+                    bot,
+                    state,
+                    &request,
+                    &stand_in.model,
+                    &stand_in.snapshot,
+                    audit_context.as_ref(),
+                )
+                .await?;
+                Ok((answer, Some(stand_in)))
+            };
+            let (result, draft_sent) = if use_draft {
+                match run_private_generation(
+                    bot,
+                    &state.answer_drafts,
+                    chat_id,
+                    thread_id,
+                    status_id,
+                    generate,
+                )
+                .await
+                {
+                    Generation::Finished { result, draft_sent } => (result, draft_sent),
+                    Generation::Stopped => {
+                        edit_message_text_with_retry(
+                            bot,
+                            chat_id,
+                            status_id,
+                            "Generation stopped.",
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            } else {
+                (generate.await, false)
+            };
+            let (answer, stand_in) = match result {
+                Ok(value) => value,
+                Err(err) if draft_sent => {
+                    let (text, _) = terminal_error_message(
+                        &err,
+                        "Failed to answer this request. Please try again.",
+                    );
+                    if dismiss_draft_with_notice(
+                        bot,
+                        chat_id,
+                        MessageId(request.message_id as i32),
+                        thread_id,
+                        status_id,
+                        &text,
+                    )
+                    .await
+                    {
+                        error!("QA request failed after draft started: {err:#}");
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(answer) = answer else {
+                return Ok(());
+            };
+            let (model, snapshot) = stand_in.as_ref().map_or((model, snapshot), |stand_in| {
+                (&stand_in.model, &stand_in.snapshot)
+            });
+            deliver_answer(bot, state, &request, model, snapshot, answer, draft_sent).await
         },
     )
     .await
 }
 
-/// One attempt at a request on `model`: call it and deliver the answer.
-async fn answer_request(
+struct GeneratedAnswer {
+    text: String,
+    gemini_model_used: Option<String>,
+    quick_search_attempted: bool,
+}
+
+/// One attempt on the selected model. Only chat search delivers inline.
+async fn generate_answer(
     bot: &Bot,
     state: &AppState,
     request: &PendingQRequest,
     model: &QaModel,
     snapshot: &ModelCatalogSnapshot,
     audit_context: Option<&LlmAuditContext>,
-) -> Result<()> {
+) -> Result<Option<GeneratedAnswer>> {
+    crate::llm::answer_preview::reset();
     if let Some(config) = model.config() {
         let summary = summarize_media_files(&request.enrichment.media_files);
         if !crate::llm::text_model::third_party_model_matches_request_capabilities(
@@ -732,7 +764,8 @@ async fn answer_request(
                 snapshot,
                 audit_context,
             )
-            .await;
+            .await
+            .map(|()| None);
         }
         QaCommandMode::Standard => {
             run_standard_request(model, request, system_prompt, query, audit_context).await
@@ -758,42 +791,204 @@ async fn answer_request(
             result
         }
     };
-    let (response, gemini_model_used) = response.map_err(|err| {
+    let (mut response, gemini_model_used) = response.map_err(|err| {
         error!("QA request failed: {summary}, error={err:#}");
         err
     })?;
 
+    if request.mode == QaCommandMode::ChatContext {
+        response = sanitize_chat_citations(&response, request.chat_id, &qc_valid_message_ids);
+    }
+    Ok(Some(GeneratedAnswer {
+        text: response,
+        gemini_model_used,
+        quick_search_attempted,
+    }))
+}
+
+async fn dismiss_draft_with_notice(
+    bot: &Bot,
+    chat_id: ChatId,
+    reply_to: MessageId,
+    thread_id: Option<teloxide::types::ThreadId>,
+    status_id: MessageId,
+    text: &str,
+) -> bool {
+    let reply = teloxide::types::ReplyParameters::new(reply_to).allow_sending_without_reply();
+    let sent = retry_after_only("dismiss draft notice", || {
+        let request = bot
+            .send_message(chat_id, text)
+            .reply_parameters(reply.clone());
+        match thread_id {
+            Some(thread) => request.message_thread_id(thread),
+            None => request,
+        }
+    })
+    .await;
+    if let Err(err) = sent {
+        warn!("Could not send terminal notice to dismiss draft: {err}");
+        return false;
+    }
+    if let Err(err) = bot.delete_message(chat_id, status_id).await {
+        warn!("Could not remove the QA status after dismissing the draft: {err}");
+    }
+    true
+}
+
+async fn deliver_answer(
+    bot: &Bot,
+    state: &AppState,
+    request: &PendingQRequest,
+    model: &QaModel,
+    snapshot: &ModelCatalogSnapshot,
+    answer: GeneratedAnswer,
+    draft_sent: bool,
+) -> Result<()> {
+    let GeneratedAnswer {
+        text: response,
+        gemini_model_used,
+        quick_search_attempted,
+    } = answer;
     if response.trim().is_empty() {
-        bot.edit_message_text(ChatId(request.chat_id), MessageId(request.selection_message_id as i32)).text("I couldn't find an answer to your question. Please try rephrasing or asking something else.")
-            .await?;
+        let text = "I couldn't find an answer to your question. Please try rephrasing or asking something else.";
+        if draft_sent
+            && dismiss_draft_with_notice(
+                bot,
+                ChatId(request.chat_id),
+                MessageId(request.message_id as i32),
+                request.message_thread_id,
+                MessageId(request.selection_message_id as i32),
+                text,
+            )
+            .await
+        {
+            return Ok(());
+        }
+        edit_message_text_with_retry(
+            bot,
+            ChatId(request.chat_id),
+            MessageId(request.selection_message_id as i32),
+            text,
+        )
+        .await?;
         return Ok(());
     }
 
-    if request.mode == QaCommandMode::ChatContext {
-        warn_on_unverified_chat_links(
-            &response,
-            request.chat_id,
-            &qc_valid_message_ids,
-            request.message_id,
-        );
-    }
-
-    let answer_insert = (request.mode == QaCommandMode::Standard)
+    let mut answer_insert = (request.mode == QaCommandMode::Standard)
         .then(|| answer_message_insert(state, request, response.clone()));
-    send_qa_answer(
-        bot,
-        request,
-        model,
-        snapshot,
-        response,
-        gemini_model_used.as_deref(),
-        quick_search_attempted,
-    )
-    .await?;
+    let response_text = append_quick_search_footer(response, request.mode, quick_search_attempted);
+    let mut content = ResponseContent::new(response_text);
+    if !model.model_id().is_empty() {
+        content = content.with_model(model.result_display_name(
+            snapshot,
+            request.mode,
+            gemini_model_used.as_deref(),
+        ));
+    }
+    let title = if request.mode == QaCommandMode::ChatContext {
+        "Answer about Chat"
+    } else {
+        "Answer to Your Question"
+    };
+    let chat_id = ChatId(request.chat_id);
+    let status_id = MessageId(request.selection_message_id as i32);
+    if draft_sent {
+        let message_id = match send_new_response(
+            bot,
+            chat_id,
+            MessageId(request.message_id as i32),
+            request.message_thread_id,
+            &content,
+            title,
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(err) => {
+                if matches!(
+                    err.downcast_ref::<teloxide::RequestError>(),
+                    Some(
+                        teloxide::RequestError::InvalidJson { .. }
+                            | teloxide::RequestError::Network(_)
+                            | teloxide::RequestError::Io(_)
+                            | teloxide::RequestError::Api(teloxide::ApiError::Unknown(_))
+                    )
+                ) {
+                    if let Ok(req_err) = err.downcast::<teloxide::RequestError>() {
+                        return Err(AnswerDeliveryError(req_err).into());
+                    }
+                    unreachable!("checked downcast_ref succeeded");
+                }
+                return Err(err);
+            }
+        };
+        if let Some(insert) = &mut answer_insert {
+            insert.message_id = i64::from(message_id.0);
+        }
+        if let Err(err) = bot.delete_message(chat_id, status_id).await {
+            warn!("Could not remove the QA status after sending the persistent answer: {err}");
+        }
+    } else {
+        send_response(bot, chat_id, status_id, &content, title).await?;
+    }
     if let Some(insert) = answer_insert {
         if let Err(err) = state.db.queue_message_insert(insert).await {
             warn!("Failed to queue /q answer: {err}");
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+    use crate::test_support::{response_with_status, ExpectedRequest, TestServer};
+
+    #[test]
+    fn answer_delivery_error_reports_ambiguous_delivery_status() {
+        let err: anyhow::Error = AnswerDeliveryError(teloxide::RequestError::Api(
+            teloxide::ApiError::Unknown("Internal Server Error".into()),
+        ))
+        .into();
+        let (text, partial) = terminal_error_message(&err, "generic failure");
+        assert!(!partial);
+        assert!(text.contains("did not confirm delivery"));
+    }
+
+    #[tokio::test]
+    async fn dismiss_draft_with_notice_sends_new_reply_and_deletes_status() {
+        let server = TestServer::new(vec![
+            ExpectedRequest::new(
+                "POST",
+                "/bot123:test/SendMessage",
+                response_with_status(
+                    200,
+                    br#"{"ok":true,"result":{"message_id":77,"date":1,"chat":{"id":8,"type":"private"},"text":"notice"}}"#
+                        .to_vec(),
+                ),
+            )
+            .with_body_fragment(b"I couldn't find an answer")
+            .with_body_fragment(br#""reply_parameters":{"message_id":5"#)
+            .with_body_fragment(br#""allow_sending_without_reply":true"#),
+            ExpectedRequest::new(
+                "POST",
+                "/bot123:test/DeleteMessage",
+                response_with_status(200, br#"{"ok":true,"result":true}"#.to_vec()),
+            )
+            .with_body_fragment(br#""message_id":9"#),
+        ]);
+        let bot = Bot::new("123:test").set_api_url(server.base_url());
+        assert!(
+            dismiss_draft_with_notice(
+                &bot,
+                ChatId(8),
+                MessageId(5),
+                None,
+                MessageId(9),
+                "I couldn't find an answer",
+            )
+            .await
+        );
+        server.join().unwrap();
+    }
 }
