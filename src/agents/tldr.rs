@@ -28,7 +28,8 @@ const CHUNK_RETRY_DELAY_MS: u64 = 1_500;
 const MAX_TLDR_MAP_CONCURRENCY: usize = 3;
 
 pub(crate) const DIGEST_INSTRUCTIONS: &str = r#"
-保留上述完整的 Markdown 总结。最后另起一行附加一个以 ```digest 开头、以 ``` 结尾的 JSON 代码块：
+保留上述完整的 Markdown 总结，直接从第一节开始。不要添加开场问候、自我介绍或另外写总览，程序会用下方数据生成开头的速览。用三级或更深的标题写小节。
+最后另起一行附加一个以 ```digest 开头、以 ``` 结尾的 JSON 代码块：
 {"topics":[{"title":"简短话题标题","detail":"一句话说明","message_ids":[123]}],"decisions":[],"questions":[]}
 三个数组分别包含主要话题、明确做出的决定和讨论中尚未解答的问题，每类最多 4 项。每项给出 1–3 个支持它的实际 message_id（整数），只引用输入或分段小结中明确提供且直接支持该项的 ID；不要引用仅在 reply_to_message_id 字段出现的 ID。不要生成消息链接。没有有效证据时留空数组。
 "#;
@@ -227,6 +228,7 @@ fn build_merge_input(summaries: &[ChunkSummary]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prompts::TLDR_SYSTEM_PROMPT;
     use chrono::Utc;
 
     fn message(id: i64, text: &str) -> MessageRow {
@@ -285,8 +287,16 @@ mod tests {
     #[test]
     fn tldr_prompts_keep_required_output_clauses() {
         assert!(TLDR_CHUNK_PROMPT.contains("投资标的物"));
-        assert!(TLDR_MERGE_PROMPT.contains("投资标的物"));
-        assert!(TLDR_MERGE_PROMPT.contains("{bot_name}"));
-        assert!(TLDR_MERGE_PROMPT.contains("10位用户"));
+        for prompt in [TLDR_SYSTEM_PROMPT, TLDR_MERGE_PROMPT] {
+            assert!(prompt.contains("投资标的物"));
+            assert!(prompt.contains("{bot_name}"));
+            assert!(prompt.contains("10位用户"));
+            assert!(prompt.contains("## 一、群聊主要内容汇总"));
+            assert!(prompt.contains("## 二、主要参与者及其观点"));
+            assert!(prompt.contains("## 三、投资相关信息"));
+        }
+        assert!(DIGEST_INSTRUCTIONS.contains("不要添加开场问候"));
+        assert!(DIGEST_INSTRUCTIONS.contains("```digest"));
+        assert!(DIGEST_INSTRUCTIONS.contains("message_ids"));
     }
 }

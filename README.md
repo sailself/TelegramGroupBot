@@ -13,11 +13,11 @@ A Rust rewrite of TelegramGroupHelperBot focused on performance and lower resour
 - Writes structured JSON logs to `logs/bot.jsonl` and `logs/timing.jsonl`.
 
 ## Commands
-- `/tldr [N]` - Summarize recent stored chat history or reply to start at that message. Topic, decision and open-question buttons appear when the model supplies matching source IDs. Tap to privately inspect excerpts and original messages. The requester can draft a poll for confirmation or summarize an earlier window or new messages privately, up to 100 at a time. Reply with `/q` to ask about the summary.
+- `/tldr [N]` - Summarize recent stored chat history or reply to start at that message. When a digest is available, topics, decisions and open questions stay visible. Tap a numbered title to expand its full section. Topic, decision and open-question buttons appear when the model supplies matching source IDs. Tap to privately inspect excerpts and original messages. The requester can draft a poll for confirmation or summarize an earlier window or new messages privately, up to 100 at a time. Reply with `/q` to ask about the summary.
 - `/catchup` - Private group digest since your last stored activity. This uses your last message as a proxy for where you left off. It scans up to 400 missed messages and selects up to 32, prioritizing direct replies and mentions. On groups where direct private delivery is unavailable, tap the requester-only button. The digest is never published to the group as a fallback.
 - `/vote Which photo should we use?` - Reply to a cached album of at least two photos to publish an anonymous visual poll immediately. Without an album, `/vote [direction]` drafts an anonymous poll from recent discussion or replied text. Only the requester can confirm publication.
 - `/quiz [1–5] [instructions]` - Post native anonymous quiz polls with explanations. Defaults to three questions. Reply to text, a photo, a supported Telegraph article or X post, or use recent discussion. The bot checks for a matching text excerpt or a supplied photo. Generated answers can still be wrong. Use `/quiz --ranked 3` to opt into public votes and a **Leaderboard** button showing the five highest scores. Ranked scores are held in memory for up to 30 minutes or until restart or eviction (64 active boards, 2,000 players each).
-- `/factcheck` - Fact-check a statement (text or reply). Manually select a sentence when replying to focus the check. An explicit claim in the command takes precedence. Buttons provide private rechecking, explanation and additional sources using the written report and configured default text model.
+- `/factcheck` - Fact-check a statement (text or reply). The verdict and first summary section stay visible. Tap later section titles to see detailed checks, tables and sources. Manually select a sentence when replying to focus the check. An explicit claim in the command takes precedence. Buttons provide private rechecking, explanation and additional sources using the written report and configured default text model.
 - When Gemini and a ready Codex model can both serve a `/tldr` or `/factcheck` request, the bot first asks the sender to pick one (default model first). Without an answer within `MODEL_SELECTION_TIMEOUT`, it runs on `DEFAULT_TEXT_MODEL`. Requests Codex cannot serve (such as video, audio, or documents it does not support) skip the picker.
 - `/q` - Ask a question (uses model selection when third-party models are configured). For a question with a YouTube link, the picker lists Gemini first when it is enabled, because only Gemini watches the video. Other models receive the link as text. Without an answer within `MODEL_SELECTION_TIMEOUT`, the question runs on `DEFAULT_TEXT_MODEL`. For an attached or directly replied-to video, automatic routing uses a compatible configured default, then Gemini when available, then the first ready third-party model that supports the request.
 - `/qc` - Ask about this chat through independently routed recall, analytics whose results are exact only for the normalized query over eligible stored-text rows, or LLM-assisted topic discovery.
@@ -50,7 +50,7 @@ A Rust rewrite of TelegramGroupHelperBot focused on performance and lower resour
 
 - For supported group pickers, tap **Choose settings** to open a requester-only keyboard. The regular progress message becomes the result. Private chats use ordinary keyboards. If Telegram rejects a settings overlay, an owner-checked ordinary keyboard is used. Existing selection deadlines still apply.
 - A manually quoted passage focuses `/q` and `/qq`. Only the direct reply supplies reply media and links. Attached or directly replied Live Photos use their motion clip for video-capable Q&A, fact-checking and `/vid`. Image editing uses the still.
-- Structured or long answers try Telegram rich messages first, including headings, tables, code, math and expandable quotes. The existing HTML, plain text and Telegraph overflow paths remain available. Private panels never fall back to Telegraph.
+- Structured or long answers try Telegram rich messages first, including headings, tables, code, math and expandable quotes. For structured `/tldr` and `/factcheck` reports, each reader can expand and collapse sections locally. If the headings are ambiguous or folding is unsupported, the bot can display the full report unfolded. The existing HTML, plain text and Telegraph overflow paths remain available. Private panels never fall back to Telegraph.
 - In private chats, `/q` and `/qq` use temporary drafts with Stop when supported. Eligible Gemini and Responses/Codex calls preview answer text incrementally. Other calls may show only a waiting indicator until completion. Stop cancels local generation and delivery. Providers may still charge for work already started.
 - Digest, search and fact-check controls use bounded in-memory caches (up to 128 entries per cache, 30 minutes, cleared on restart). Old buttons may expire. Privacy-sensitive controls require ephemeral-message support.
 - Polls require permission to send polls. In groups the bot must be able to verify the requester's membership and poll permissions. Polls stop on uncertain delivery to avoid duplicates. Add `catchup`, `quiz` and `vote` to `ACCESS_CONTROLLED_COMMANDS` if they should require the whitelist.
@@ -221,7 +221,7 @@ The container defaults to `DATABASE_URL=sqlite:///data/bot.db`. Mount `./data` t
 - `ENABLE_QC_TOPIC_DISCOVERY` - Enables semantic topic discovery for `/qc`. Default: `true`. Topic discovery analyzes at most `TLDR_MAX_MESSAGES` newest eligible stored text messages in the requested UTC range, using `TLDR_CHUNK_SIZE` chunks and up to four concurrent map calls. Results disclose capped and partial coverage and are LLM-assisted classifications, not exact semantic counts.
 - `AGENT_STEP_MODEL` - Model for cheap pipeline steps (claim extraction, query planning, reflection, chunk summaries). Accepts `gemini` or a runtime model id; `openai-codex:<slug>` works even for slugs not in the catalog (e.g. `openai-codex:gpt-5.4-mini`). Empty = derive automatically: a Codex final model runs steps on itself at `AGENT_STEP_REASONING`; a public OpenAI final model runs steps on itself at `AGENT_STEP_REASONING`; a Gemini final model uses `GEMINI_LITE_MODEL`. Default: empty.
 - `AGENT_STEP_REASONING` - Per-call reasoning effort for Responses-provider cheap pipeline steps and internal `/s` selection or `/qc` analytics gathering. It applies to public OpenAI and Codex, is ignored by other providers, and is validated against available Codex metadata; it does not replace the user's selected Codex reasoning level for final answers. Default: `low`.
-- `AGENT_MAX_WALL_CLOCK_SECS` - Absolute time budget for `/qc`, `/factcheck`, and `/tldr` text generation, including model resolution, all pipeline phases, and any legacy fallback. Expiry cancels local work and reports a timeout; fallback never resets the budget. Input preparation, time spent in the `/tldr`/`/factcheck` model picker, final delivery, and the optional TLDR infographic are outside this budget. Default: `480`; native Gemini pipelines that can reach Argon use `GEMINI_ARGON_MAX_WALL_CLOCK_SECS` instead.
+- `AGENT_MAX_WALL_CLOCK_SECS` - Absolute time budget for `/qc`, `/factcheck`, and `/tldr` text generation, including model resolution, all pipeline phases, and any legacy fallback. Expiry cancels local work and reports a timeout; fallback never resets the budget. Input preparation, time spent in the `/tldr`/`/factcheck` model picker, final delivery, and the optional TLDR infographic are outside this budget. Default: `480`.
 - `TLDR_MAP_REDUCE_THRESHOLD` - `/tldr` switches to map-reduce above this many messages; at or below it the original single-call path runs unchanged. Default: `150`.
 - `TLDR_CHUNK_SIZE` - Messages per map-reduce chunk (chunks are summarized sequentially to keep memory flat). Default: `100`.
 - `TLDR_MAX_MESSAGES` - Hard cap on messages fetched for `/tldr`, including the previously unbounded reply-anchored variant. Default: `2000`.
@@ -241,22 +241,17 @@ The container defaults to `DATABASE_URL=sqlite:///data/bot.db`. Mount `./data` t
 
 ### Gemini settings
 - `ENABLE_GEMINI` - When `false`, Gemini API-backed models and Gemini-only commands (`/vid`, `/mysong`) are disabled and hidden from model/command pickers. `/s` remains available when another ready model with `tools=true` is configured. Default: `true`.
-- `GEMINI_MODEL` - Default Gemini model. Default: `gemini-3.8-flash`.
-- `GEMINI_LITE_MODEL` - Lite fallback model after `GEMINI_MODEL` failures. Default: `gemini-3.5-flash-lite`.
-- `GEMINI_PRO_MODEL` - Pro model. Default: `gemini-4-argon`.
+- `GEMINI_MODEL` - Default Gemini model. Default: `gemini-4-neon`.
+- `GEMINI_LITE_MODEL` - Lite fallback model after `GEMINI_MODEL` failures. Default: `gemini-4-hydrogen`.
+- `GEMINI_PRO_MODEL` - Pro model. Default: `gemini-4-carbon`.
 - `GEMINI_IMAGE_MODEL` - Image model. Default: `gemini-3-pro-image-preview`.
 - `GEMINI_MUSIC_MODEL` - Music model for `/mysong`. Default: `lyria-3-pro-preview`.
 - `GEMINI_VIDEO_MODEL` - Video model for `/vid`, called through the Interactions API. Default: `gemini-omni-1.2-flash`. Veo models are no longer served by the Gemini API.
-- `GEMINI_TEMPERATURE` - Default: `0.7`. Argon omits this sampling parameter.
-- `GEMINI_TOP_K` - Default: `40`. Argon omits this sampling parameter.
-- `GEMINI_TOP_P` - Default: `0.95`. Argon omits this sampling parameter.
-- `GEMINI_MAX_OUTPUT_TOKENS` - Positive output budget, including reasoning. Native Argon clamps it to `32768` per hop and honors smaller values. Default: `32768`.
-- `GEMINI_THINKING_LEVEL` - Model-aware `thinkingConfig.thinkingLevel` for Gemini 3 and Argon, validated against the target model; omitted for Gemini 2.5. Default: `medium`.
+- `GEMINI_MAX_OUTPUT_TOKENS` - Positive output budget, including reasoning. `gemini-4-carbon` clamps it to `32768` for non-streaming requests while honoring smaller values; other Gemini 4 and Helium models preserve higher values (e.g. `65536`). Default: `32768`.
+- `GEMINI_THINKING_LEVEL` - Model-aware `thinkingConfig.thinkingLevel` for Gemini 3, Gemini 4, and Gemini Helium, validated against the target model; omitted for Gemini 2.5. Custom sampling parameters (`temperature`, `topP`, `topK`) are always omitted. Default: `medium`.
 - `GEMINI_SAFETY_SETTINGS` - Safety profile: `standard` or `permissive` (`off`/`none` are treated as `permissive`). Default: `permissive`.
   - `standard` maps to `BLOCK_MEDIUM_AND_ABOVE`; `permissive` maps to `OFF` for all Gemini safety categories.
-- `GEMINI_REQUEST_TIMEOUT_SECS` - Per-attempt timeout for non-Argon Gemini `generateContent` requests. Default: `90`.
-- `GEMINI_ARGON_REQUEST_TIMEOUT_SECS` - Positive per-attempt timeout for native Argon requests only. Default: `1200`.
-- `GEMINI_ARGON_MAX_WALL_CLOCK_SECS` - Positive absolute text-pipeline budget for `/qc`, `/factcheck`, and `/tldr` when native Gemini is selected and the main or Lite role is Argon, or the request uses the pro role and that role is Argon. This covers Argon reached during steps or fallback as well as the final answer. Shared across model resolution, phases, and legacy fallback; does not reset on fallback or extend Codex pipelines. Default: `1800`.
+- `GEMINI_REQUEST_TIMEOUT_SECS` - Per-attempt timeout for Gemini `generateContent` requests. Default: `180`.
 - `GEMINI_IMAGE_REQUEST_TIMEOUT_SECS` - Per-attempt timeout for Gemini image generation. Default: `300`.
 
 ### Shared third-party model catalog
@@ -267,17 +262,12 @@ The container defaults to `DATABASE_URL=sqlite:///data/bot.db`. Mount `./data` t
 - `ENABLE_OPENROUTER` - Enable OpenRouter. Default: `true`.
 - `OPENROUTER_API_KEY` - OpenRouter API key.
 - `OPENROUTER_BASE_URL` - Default: `https://openrouter.ai/api/v1`.
-- `OPENROUTER_TEMPERATURE` - Default: `0.7`.
-- `OPENROUTER_TOP_K` - Default: `40`.
-- `OPENROUTER_TOP_P` - Default: `0.95`.
 - `OPENROUTER_REQUEST_TIMEOUT_SECS` - Per-attempt request timeout. Default: `60`.
 
 ### NVIDIA hosted models (optional)
 - `ENABLE_NVIDIA` - Enable NVIDIA-hosted chat models. Default: `true`.
 - `NVIDIA_API_KEY` - NVIDIA API key for `integrate.api.nvidia.com`.
 - `NVIDIA_BASE_URL` - Default: `https://integrate.api.nvidia.com/v1`.
-- `NVIDIA_TEMPERATURE` - Default: `0.7`.
-- `NVIDIA_TOP_P` - Default: `0.95`.
 - `NVIDIA_REQUEST_TIMEOUT_SECS` - Per-attempt request timeout. Default: `60`.
 - NVIDIA hosted chat completions are integrated through their OpenAI-compatible endpoint.
 
@@ -285,8 +275,6 @@ The container defaults to `DATABASE_URL=sqlite:///data/bot.db`. Mount `./data` t
 - `ENABLE_OLLAMA` - Enable Ollama Cloud via the OpenAI-compatible chat endpoint. Default: `true`.
 - `OLLAMA_API_KEY` - Ollama API key from ollama.com.
 - `OLLAMA_BASE_URL` - Must be HTTPS, except a plain `http://` URL is allowed when the host is loopback (`localhost`, `127.0.0.1`, or `::1`) for a local Ollama server, e.g. `http://localhost:11434/v1`. Default: `https://ollama.com/v1`.
-- `OLLAMA_TEMPERATURE` - Default: `0.7`.
-- `OLLAMA_TOP_P` - Default: `0.95`.
 - `OLLAMA_REQUEST_TIMEOUT_SECS` - Per-attempt request timeout. Default: `60`.
 - Ollama models are configured through `third_party_models.json` using `"provider": "ollama"`.
 
@@ -296,9 +284,9 @@ The container defaults to `DATABASE_URL=sqlite:///data/bot.db`. Mount `./data` t
 - `OPENAI_BASE_URL` - Default: `https://api.openai.com/v1`.
 - `OPENAI_REQUEST_TIMEOUT_SECS` - Per-attempt request timeout. Default: `60`.
 
-### Gemini Argon alongside Codex
+### Gemini 4 alongside Codex
 
-Enable both providers while retaining your existing Codex default and quick-model settings. For Argon on every explicitly selected Gemini answer, use this rollout configuration (merge it into your configuration; do not replace unrelated settings):
+Enable both providers while retaining your existing Codex default and quick-model settings:
 
 ```dotenv
 ENABLE_GEMINI=true
@@ -306,24 +294,24 @@ ENABLE_OPENAI_CODEX=true
 DEFAULT_TEXT_MODEL=openai-codex
 # Keep your existing DEFAULT_QUICK_TEXT_MODEL unchanged.
 # openai-codex:selected is also accepted as DEFAULT_TEXT_MODEL.
-GEMINI_MODEL=gemini-4-argon
-GEMINI_PRO_MODEL=gemini-4-argon
-GEMINI_LITE_MODEL=gemini-3.5-flash-lite
+GEMINI_MODEL=gemini-4-neon
+GEMINI_PRO_MODEL=gemini-4-carbon
+GEMINI_LITE_MODEL=gemini-4-hydrogen
 GEMINI_THINKING_LEVEL=medium
 GEMINI_MAX_OUTPUT_TOKENS=32768
-GEMINI_ARGON_REQUEST_TIMEOUT_SECS=1200
-GEMINI_ARGON_MAX_WALL_CLOCK_SECS=1800
+GEMINI_REQUEST_TIMEOUT_SECS=180
+AGENT_MAX_WALL_CLOCK_SECS=480
 ```
 
-The picker retains one native `Gemini` entry alongside ready Codex models. Plain-text `/q` uses `GEMINI_MODEL`; media and YouTube requests use `GEMINI_PRO_MODEL`. The shipped defaults use Flash for the former and Argon for the latter; setting both roles to Argon makes both routes use Argon. `/tldr` uses the pro role. Configured fallbacks can still answer with another model after a retryable failure.
+The picker retains one native `Gemini` entry alongside ready Codex models. Plain-text `/q` uses `GEMINI_MODEL`; media and YouTube requests use `GEMINI_PRO_MODEL`. `/tldr` uses the pro role. Configured fallbacks can still answer with another model after a retryable failure.
 
-An explicit `AGENT_STEP_MODEL` takes precedence for cheap orchestration steps: keep an existing Codex override if desired. When empty, Gemini final answers derive those steps from `GEMINI_LITE_MODEL`. Image, video, and music models have independent settings; keep `DEFAULT_IMAGE_MODEL` and the existing image/video/music configuration as desired. Argon text selection does not replace those models.
+An explicit `AGENT_STEP_MODEL` takes precedence for cheap orchestration steps: keep an existing Codex override if desired. When empty, Gemini final answers derive those steps from `GEMINI_LITE_MODEL`. Image, video, and music models have independent settings; keep `DEFAULT_IMAGE_MODEL` and the existing image/video/music configuration as desired.
 
 This adapter uses bounded single-hop native `generateContent`, including tool turns. `MAX_TOKENS`, `CONTINUATION`, blocked responses, and empty final responses are reported as incomplete/errors instead of delivered as completed answers. It does not resume continuation tokens or implement long decode; automatic continuation and Interactions/background execution remain separate future work. The output cap includes reasoning. A longer client timeout does not guarantee that the server completes a request; see Google's [native migration guide](https://ai.google.dev/gemini-api/docs/generate-content/latest-model) and [long-decode guide](https://ai.google.dev/gemini-api/docs/generate-content/long-decode).
 
-Argon uses its own per-attempt request timeout. For `/qc`, `/factcheck`, and `/tldr`, native Gemini pipelines that can reach a configured Argon role use one absolute deadline across model resolution, phases, and legacy fallback. Codex pipelines retain `AGENT_MAX_WALL_CLOCK_SECS=480`; non-Argon HTTP calls retain `GEMINI_REQUEST_TIMEOUT_SECS=90`. Input preparation, final delivery, and the optional TLDR infographic remain outside the pipeline budget. `/q`, `/qq`, and `/s` use their existing bounded provider retries/tool loops, not the agent-pipeline deadline; a request with retries or several tool turns can take longer than one HTTP timeout.
+All Gemini text models share `GEMINI_REQUEST_TIMEOUT_SECS` (default `180`), and fallback chains budget one request timeout per remaining target so a slow intermediate target cannot starve the lite fallback. `/qc`, `/factcheck`, and `/tldr` share `AGENT_MAX_WALL_CLOCK_SECS` (default `480`) across model resolution, phases, and legacy fallback; input preparation, final delivery, and the optional TLDR infographic remain outside the pipeline budget. `/q`, `/qq`, and `/s` use their existing bounded provider retries/tool loops, not the agent-pipeline deadline.
 
-After updating configuration, restart the bot and inspect startup validation warnings (invalid positive budgets fall back to defaults). Verify API-project access to Argon before rollout; local configuration and unit tests do not establish account entitlement or successful live generation. Smoke-test selected Gemini text, media, a tool round trip, and structured agent steps, then confirm ordinary Codex `/q` and the existing `/qq` model still work. Check both successful output and incomplete/error reporting. To roll back Gemini availability, set `ENABLE_GEMINI=false` and restart while retaining the Codex default, quick model, and authentication; Gemini-only commands become unavailable. If the image default was Gemini, choose a ready image provider separately.
+After updating configuration, restart the bot and inspect startup validation warnings (invalid positive budgets fall back to defaults). Verify API-project access before rollout; local configuration and unit tests do not establish account entitlement or successful live generation. Smoke-test selected Gemini text, media, a tool round trip, and structured agent steps, then confirm ordinary Codex `/q` and the existing `/qq` model still work. To roll back Gemini availability, set `ENABLE_GEMINI=false` and restart while retaining the Codex default, quick model, and authentication; Gemini-only commands become unavailable. If the image default was Gemini, choose a ready image provider separately.
 
 ### OpenAI Codex via ChatGPT (optional)
 - `ENABLE_OPENAI_CODEX` - Enable ChatGPT-backed Codex support. Default: `true`.

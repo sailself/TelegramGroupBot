@@ -10,7 +10,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
-use crate::config::{is_gemini_argon_model, CONFIG};
+use crate::config::CONFIG;
 use crate::llm::audit::{LlmAuditContext, LlmUsageRecord};
 use crate::llm::media::{
     detect_mime_type, download_media_ordered, spawn_cwd_image_uploads, AudioInputError, MediaFile,
@@ -121,6 +121,11 @@ struct UploadedFileRef {
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com";
 /// generateContent: two attempts, 900ms apart (plus jitter / Retry-After).
 const GEMINI_RETRY_POLICY: RetryPolicy = RetryPolicy::linear(2, Duration::from_millis(900));
+/// Fallback targets manage retries inside their own per-target deadline so a
+/// timed-out target immediately hands off to the next model.
+const GEMINI_FALLBACK_ATTEMPT_POLICY: RetryPolicy = RetryPolicy::linear(1, Duration::ZERO);
+const GEMINI_FALLBACK_BACKOFF: Duration = Duration::from_millis(900);
+const GEMINI_DEFAULT_FALLBACK_MAX_ATTEMPTS: usize = 2;
 /// File API calls and generated-video downloads: cheap to repeat.
 const GEMINI_FILE_RETRY_POLICY: RetryPolicy = RetryPolicy::linear(2, Duration::from_millis(500));
 const GEMINI_FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -149,17 +154,36 @@ fn gemini_error_allows_model_fallback(err: &anyhow::Error) -> bool {
     }
 }
 
-/// Total time the fallback chain may spend after the primary model failed.
+/// Total time the fallback chain may spend after the primary model failed:
+/// one request timeout budget per fallback target so a slow intermediate
+/// target cannot starve the remaining fallback models.
 fn gemini_fallback_budget(targets: &[GeminiFallback<'_>]) -> Duration {
-    targets
-        .iter()
-        .map(|target| gemini_generate_content_timeout(target.model))
-        .max()
-        .unwrap_or_else(|| Duration::from_secs(CONFIG.gemini.request_timeout_secs))
+    gemini_generate_content_timeout().saturating_mul(targets.len().max(1) as u32)
 }
 
-fn gemini_generate_content_timeout(model: &str) -> Duration {
-    Duration::from_secs(CONFIG.gemini.request_timeout_secs_for(model))
+fn gemini_generate_content_timeout() -> Duration {
+    Duration::from_secs(CONFIG.gemini.request_timeout_secs)
+}
+
+fn has_gemini_model_prefix(model: &str, base: &str) -> bool {
+    let model = model.trim();
+    model.eq_ignore_ascii_case(base)
+        || (model
+            .get(..base.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(base))
+            && model[base.len()..].starts_with('-')
+            && model.len() > base.len() + 1
+            && model[base.len() + 1..]
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+}
+
+fn is_gemini_carbon_model(model: &str) -> bool {
+    has_gemini_model_prefix(model, "gemini-4-carbon")
+}
+
+fn is_gemini_helium_model(model: &str) -> bool {
+    has_gemini_model_prefix(model, "gemini-helium")
 }
 
 fn gemini_generate_content_url(model: &str) -> String {
@@ -813,7 +837,7 @@ async fn call_gemini_api_value(
         model,
         payload,
         system_prompt_label,
-        gemini_generate_content_timeout(model),
+        gemini_generate_content_timeout(),
         audit_context,
         operation,
     )
@@ -825,6 +849,27 @@ async fn call_gemini_api_value_with_timeout(
     payload: &Value,
     system_prompt_label: Option<&str>,
     timeout: Duration,
+    audit_context: Option<&LlmAuditContext>,
+    operation: &str,
+) -> Result<Value> {
+    call_gemini_api_value_with_timeout_and_policy(
+        model,
+        payload,
+        system_prompt_label,
+        timeout,
+        &GEMINI_RETRY_POLICY,
+        audit_context,
+        operation,
+    )
+    .await
+}
+
+async fn call_gemini_api_value_with_timeout_and_policy(
+    model: &str,
+    payload: &Value,
+    system_prompt_label: Option<&str>,
+    timeout: Duration,
+    retry_policy: &RetryPolicy,
     audit_context: Option<&LlmAuditContext>,
     operation: &str,
 ) -> Result<Value> {
@@ -856,7 +901,7 @@ async fn call_gemini_api_value_with_timeout(
                 .with_redaction(redact_gemini_api_key);
             call_with_retry(
                 &call,
-                &GEMINI_RETRY_POLICY,
+                retry_policy,
                 move |_| {
                     if streaming {
                         crate::llm::answer_preview::reset();
@@ -1090,9 +1135,6 @@ fn extract_function_calls(content: &Value) -> Vec<Value> {
 
 fn base_generation_config() -> Value {
     json!({
-        "temperature": CONFIG.gemini.temperature,
-        "topK": CONFIG.gemini.top_k,
-        "topP": CONFIG.gemini.top_p,
         "maxOutputTokens": CONFIG.gemini.max_output_tokens,
     })
 }
@@ -1100,12 +1142,12 @@ fn base_generation_config() -> Value {
 /// Gemini 2.5 uses thinking budgets rather than thinking levels.
 fn thinking_config_for(model: &str, level: &str) -> Option<Value> {
     let model = model.trim().to_ascii_lowercase();
-    let argon = is_gemini_argon_model(&model);
-    if !argon && !model.starts_with("gemini-3-") && !model.starts_with("gemini-3.") {
+    let gemini_4 = model.starts_with("gemini-4-") || model.starts_with("gemini-4.");
+    let helium = is_gemini_helium_model(&model);
+    if !gemini_4 && !helium && !model.starts_with("gemini-3-") && !model.starts_with("gemini-3.") {
         return None;
     }
     let level = level.trim().to_ascii_lowercase();
-    // Empty retains the provider default, as it did before Argon support.
     if level.is_empty() {
         return None;
     }
@@ -1114,8 +1156,12 @@ fn thinking_config_for(model: &str, level: &str) -> Option<Value> {
         (&["minimal", "high"], "minimal")
     } else if model.starts_with("gemini-3-pro") {
         (&["low", "high"], "high")
-    } else if argon || model.starts_with("gemini-3.8-flash") {
+    } else if helium {
+        (&["minimal", "low", "medium", "high", "xhigh"], "medium")
+    } else if is_gemini_carbon_model(&model) || model.starts_with("gemini-3.8-flash") {
         (&["low", "medium", "high"], "medium")
+    } else if gemini_4 {
+        (&["low", "medium", "high", "xhigh"], "medium")
     } else if model.starts_with("gemini-3.6-flash") {
         (&["minimal", "low", "medium", "high"], "medium")
     } else if model.starts_with("gemini-3.5-flash-lite")
@@ -1148,10 +1194,12 @@ fn apply_model_generation_policy(
     if let Some(thinking) = thinking_config_for(model, thinking_level) {
         config.insert("thinkingConfig".to_string(), thinking);
     }
-    if is_gemini_argon_model(model) {
-        for field in ["temperature", "topP", "topK", "candidateCount"] {
-            config.remove(field);
-        }
+    // Modern Gemini reasoning models deprecate custom sampling knobs (and
+    // reject some of them with HTTP 400); rely on thinkingLevel instead.
+    for field in ["temperature", "topP", "topK", "candidateCount"] {
+        config.remove(field);
+    }
+    if is_gemini_carbon_model(model) {
         let configured = config
             .get("maxOutputTokens")
             .and_then(Value::as_u64)
@@ -1161,10 +1209,10 @@ fn apply_model_generation_policy(
         } else {
             configured.min(32768)
         };
-        if configured != bounded {
+        if configured > 32768 {
             warn!(
                 model,
-                "Normalizing Argon output budget to bounded single-hop limit"
+                "Normalizing Carbon output budget to bounded non-streaming limit"
             );
         }
         config.insert("maxOutputTokens".to_string(), json!(bounded));
@@ -1181,7 +1229,7 @@ fn generation_config_for(model: &str, thinking_level: &str) -> Value {
 }
 
 /// Rebuild model-dependent settings while preserving response format and other
-/// request settings. Sampling defaults are restored after an Argon hop.
+/// request settings across fallback hops.
 fn payload_for_model(payload: &Value, model: &str, thinking_level: &str) -> Value {
     let mut payload = payload.clone();
     let mut config = base_generation_config()
@@ -1201,13 +1249,13 @@ fn with_response_json_schema(config: Value, response_json_schema: Option<&Value>
         return config;
     };
     let mut config_object = config.as_object().cloned().unwrap_or_default();
-    config_object.remove("responseMimeType");
-    config_object.remove("responseJsonSchema");
+    config_object.remove("responseFormat");
     config_object.remove("responseSchema");
     config_object.insert(
-        "responseFormat".to_string(),
-        json!({"text": {"mimeType": "application/json", "schema": schema}}),
+        "responseMimeType".to_string(),
+        Value::String("application/json".to_string()),
     );
+    config_object.insert("responseJsonSchema".to_string(), schema.clone());
     Value::Object(config_object)
 }
 
@@ -1371,7 +1419,7 @@ pub async fn call_gemini_with_tool_runtime(
     } else {
         CONFIG.gemini.model.as_str()
     };
-    let deadline = TurnDeadline::for_runtime(gemini_generate_content_timeout(model), runtime);
+    let deadline = TurnDeadline::for_runtime(gemini_generate_content_timeout(), runtime);
     let mut protocol = GeminiProtocol {
         model,
         system_prompt,
@@ -1462,7 +1510,7 @@ fn gemini_fallback_targets<'a>(
         targets.push(GeminiFallback {
             model: default,
             operation: "call_gemini_fallback",
-            attempts: 1,
+            attempts: GEMINI_DEFAULT_FALLBACK_MAX_ATTEMPTS,
         });
     }
     if !lite.is_empty()
@@ -1622,7 +1670,20 @@ async fn run_gemini_model_fallbacks(
 ) -> Result<GeminiCallResult> {
     let mut last_error = primary_err;
     for target in targets {
+        let target_deadline = tokio::time::Instant::now() + gemini_generate_content_timeout();
         for attempt in 1..=target.attempts {
+            if attempt > 1 {
+                let remaining =
+                    target_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining < Duration::from_secs(2) {
+                    break;
+                }
+                tokio::time::sleep(GEMINI_FALLBACK_BACKOFF).await;
+            }
+            let remaining = target_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             warn!(
                 model = target.model,
                 attempt,
@@ -1631,10 +1692,12 @@ async fn run_gemini_model_fallbacks(
             );
             let fallback_payload =
                 payload_for_model(payload, target.model, &CONFIG.gemini.thinking_level);
-            let response = call_gemini_api_value(
+            let response = call_gemini_api_value_with_timeout_and_policy(
                 target.model,
                 &fallback_payload,
                 system_prompt_label,
+                remaining,
+                &GEMINI_FALLBACK_ATTEMPT_POLICY,
                 audit_context,
                 target.operation,
             )
@@ -1655,6 +1718,9 @@ async fn run_gemini_model_fallbacks(
                     ));
                     if !retryable {
                         return Err(last_error);
+                    }
+                    if tokio::time::Instant::now() >= target_deadline {
+                        break;
                     }
                 }
             }
@@ -1982,8 +2048,12 @@ mod tests {
                 .is_none(),
             "2.5 models reject thinkingLevel: {for_flash_25}"
         );
+        for key in ["temperature", "topP", "topK", "candidateCount"] {
+            assert!(for_flash_25["generationConfig"].get(key).is_none(), "{key}");
+        }
         assert_eq!(
-            for_flash_25["generationConfig"]["temperature"], 0.25,
+            for_flash_25["generationConfig"]["maxOutputTokens"],
+            primary["generationConfig"]["maxOutputTokens"],
             "other generation settings survive"
         );
         assert_eq!(for_flash_25["contents"], primary["contents"]);
@@ -2010,39 +2080,41 @@ mod tests {
     }
 
     #[test]
-    fn generation_config_carries_the_thinking_level_for_gemini_3() {
+    fn generation_config_omits_sampling_fields_and_sets_thinking_level() {
         let config = generation_config_for("gemini-3-pro", "high");
         assert_eq!(config["thinkingConfig"]["thinkingLevel"], "high");
-        assert_eq!(config["temperature"], json!(CONFIG.gemini.temperature));
+        for key in ["temperature", "topP", "topK", "candidateCount"] {
+            assert!(config.get(key).is_none(), "{key}");
+        }
         assert!(generation_config_for("gemini-2.5-flash", "high")
             .get("thinkingConfig")
             .is_none());
     }
 
     #[test]
-    fn argon_generation_uses_supported_thinking_and_a_bounded_output_budget() {
-        for (requested, expected) in [
-            ("low", "low"),
-            (" MEDIUM ", "medium"),
-            ("high", "high"),
-            ("minimal", "medium"),
-            ("invalid", "medium"),
-        ] {
-            assert_eq!(
-                thinking_config_for("gemini-4-argon", requested),
-                Some(json!({"thinkingLevel": expected}))
-            );
-        }
+    fn carbon_clamps_output_budget_while_other_gemini_4_and_helium_preserve_it() {
         for (configured, expected) in [(8000, 8000), (32768, 32768), (65536, 32768)] {
             let payload = json!({"generationConfig": {
                 "maxOutputTokens": configured, "temperature": 0.2,
                 "topP": 0.8, "topK": 20, "candidateCount": 2,
             }});
-            let adapted = payload_for_model(&payload, "gemini-4-argon", "medium");
+            let adapted = payload_for_model(&payload, "gemini-4-carbon", "medium");
             let config = &adapted["generationConfig"];
             assert_eq!(config["maxOutputTokens"], expected);
             for key in ["temperature", "topP", "topK", "candidateCount"] {
                 assert!(config.get(key).is_none(), "{key}");
+            }
+        }
+        for model in ["gemini-4-neon", "gemini-4-hydrogen", "gemini-helium"] {
+            let payload = json!({"generationConfig": {
+                "maxOutputTokens": 65536, "temperature": 0.2,
+                "topP": 0.8, "topK": 20, "candidateCount": 2,
+            }});
+            let adapted = payload_for_model(&payload, model, "medium");
+            let config = &adapted["generationConfig"];
+            assert_eq!(config["maxOutputTokens"], 65536, "{model}");
+            for key in ["temperature", "topP", "topK", "candidateCount"] {
+                assert!(config.get(key).is_none(), "{model} {key}");
             }
         }
         assert_eq!(
@@ -2058,44 +2130,89 @@ mod tests {
             Some(json!({"thinkingLevel": "minimal"}))
         );
         assert_eq!(thinking_config_for("gemini-30-unknown", "high"), None);
+        assert_eq!(thinking_config_for("gemini-40-unknown", "high"), None);
+        assert_eq!(thinking_config_for("gemini-helium2", "high"), None);
     }
 
     #[test]
-    fn argon_fallback_retargets_sampling_and_preserves_structured_output() {
+    fn gemini_4_and_helium_models_use_supported_thinking_levels() {
+        for (requested, expected) in [
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("xhigh", "medium"),
+            ("minimal", "medium"),
+            ("invalid", "medium"),
+        ] {
+            assert_eq!(
+                thinking_config_for("gemini-4-carbon", requested),
+                Some(json!({"thinkingLevel": expected})),
+                "carbon requested={requested}"
+            );
+        }
+        for model in ["gemini-4-neon", "gemini-4-hydrogen"] {
+            for (requested, expected) in [
+                ("low", "low"),
+                ("medium", "medium"),
+                ("high", "high"),
+                ("xhigh", "xhigh"),
+                ("minimal", "medium"),
+                ("invalid", "medium"),
+            ] {
+                assert_eq!(
+                    thinking_config_for(model, requested),
+                    Some(json!({"thinkingLevel": expected})),
+                    "{model} requested={requested}"
+                );
+            }
+        }
+        for model in ["gemini-helium", "gemini-helium-001"] {
+            for (requested, expected) in [
+                ("minimal", "minimal"),
+                ("low", "low"),
+                ("medium", "medium"),
+                ("high", "high"),
+                ("xhigh", "xhigh"),
+                ("invalid", "medium"),
+            ] {
+                assert_eq!(
+                    thinking_config_for(model, requested),
+                    Some(json!({"thinkingLevel": expected})),
+                    "{model} requested={requested}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_retargets_model_policy_and_preserves_structured_output() {
         let schema = json!({"type":"object","properties":{"answer":{"type":"string"}},
             "required":["answer"]});
         let config = with_response_json_schema(
-            json!({"responseMimeType":"old",
-            "responseJsonSchema":{}, "responseSchema":{}, "maxOutputTokens":8000}),
+            json!({"responseFormat":{"text":{"mimeType":"application/json"}},
+            "responseSchema":{}, "maxOutputTokens":8000}),
             Some(&schema),
         );
-        assert_eq!(config["responseFormat"]["text"]["schema"], schema);
-        assert_eq!(
-            config["responseFormat"]["text"]["mimeType"],
-            "application/json"
-        );
-        for key in ["responseMimeType", "responseJsonSchema", "responseSchema"] {
+        assert_eq!(config["responseMimeType"], "application/json");
+        assert_eq!(config["responseJsonSchema"], schema);
+        for key in ["responseFormat", "responseSchema"] {
             assert!(config.get(key).is_none());
         }
         let payload = json!({"systemInstruction":{"parts":[{"text":"system"}]},
             "contents":[{"role":"user","parts":[{"text":"question"}]}],
             "generationConfig":config});
-        let argon = payload_for_model(&payload, "gemini-4-argon", "medium");
-        let fallback = payload_for_model(&argon, "gemini-2.5-flash", "medium");
-        assert_eq!(
-            fallback["generationConfig"]["temperature"],
-            json!(CONFIG.gemini.temperature)
-        );
-        assert_eq!(
-            fallback["generationConfig"]["topK"],
-            json!(CONFIG.gemini.top_k)
-        );
+        let carbon = payload_for_model(&payload, "gemini-4-carbon", "medium");
+        let fallback = payload_for_model(&carbon, "gemini-2.5-flash", "medium");
+        for key in ["temperature", "topP", "topK", "candidateCount"] {
+            assert!(fallback["generationConfig"].get(key).is_none(), "{key}");
+        }
         assert!(fallback["generationConfig"].get("thinkingConfig").is_none());
         assert_eq!(fallback["generationConfig"]["maxOutputTokens"], 8000);
         assert_eq!(
-            fallback["generationConfig"]["responseFormat"],
-            config["responseFormat"]
+            fallback["generationConfig"]["responseMimeType"],
+            "application/json"
         );
+        assert_eq!(fallback["generationConfig"]["responseJsonSchema"], schema);
         assert_eq!(fallback["contents"], payload["contents"]);
         assert_eq!(fallback["systemInstruction"], payload["systemInstruction"]);
     }
@@ -2103,13 +2220,13 @@ mod tests {
     #[test]
     fn fallback_targets_never_repeat_a_primary_or_earlier_target() {
         for (primary, use_pro, default, lite, expected) in [
-            ("argon", true, "flash", "lite", vec!["flash", "lite"]),
-            ("argon", true, " ARGON ", "lite", vec!["lite"]),
-            ("argon", true, "flash", " ARGON ", vec!["flash"]),
-            ("argon", true, "flash", " FLASH ", vec!["flash"]),
-            ("argon", false, "unused", "lite", vec!["lite"]),
-            ("argon", true, "argon", " ARGON ", vec![]),
-            ("argon", true, " ", "", vec![]),
+            ("carbon", true, "neon", "hydrogen", vec!["neon", "hydrogen"]),
+            ("carbon", true, " CARBON ", "hydrogen", vec!["hydrogen"]),
+            ("carbon", true, "neon", " CARBON ", vec!["neon"]),
+            ("carbon", true, "neon", " NEON ", vec!["neon"]),
+            ("carbon", false, "unused", "hydrogen", vec!["hydrogen"]),
+            ("carbon", true, "carbon", " CARBON ", vec![]),
+            ("carbon", true, " ", "", vec![]),
         ] {
             let targets = gemini_fallback_targets(primary, use_pro, default, lite);
             assert_eq!(
@@ -2120,12 +2237,6 @@ mod tests {
                 expected
             );
         }
-        // A slow fallback must not inherit a shorter primary model's HTTP budget.
-        let targets = gemini_fallback_targets("gemini-3.8-flash", false, "", "gemini-4-argon");
-        assert_eq!(
-            gemini_fallback_budget(&targets),
-            Duration::from_secs(CONFIG.gemini.argon_request_timeout_secs)
-        );
     }
 
     #[test]
@@ -2148,13 +2259,23 @@ mod tests {
     }
 
     #[test]
-    fn fallback_budget_matches_one_request_timeout() {
+    fn fallback_budget_sums_per_target_request_timeouts() {
         assert_eq!(
             gemini_fallback_budget(&gemini_fallback_targets(
-                "gemini-3-pro",
+                "gemini-4-carbon",
                 true,
-                "gemini-3-flash",
-                "gemini-3-flash-lite"
+                "gemini-4-neon",
+                "gemini-4-hydrogen"
+            ))
+            .as_secs(),
+            CONFIG.gemini.request_timeout_secs * 2
+        );
+        assert_eq!(
+            gemini_fallback_budget(&gemini_fallback_targets(
+                "gemini-4-neon",
+                false,
+                "gemini-4-neon",
+                "gemini-4-hydrogen"
             ))
             .as_secs(),
             CONFIG.gemini.request_timeout_secs
@@ -2231,12 +2352,8 @@ mod tests {
     #[test]
     fn gemini_timeout_helpers_use_general_and_image_specific_config() {
         assert_eq!(
-            gemini_generate_content_timeout("gemini-3-flash").as_secs(),
+            gemini_generate_content_timeout().as_secs(),
             CONFIG.gemini.request_timeout_secs
-        );
-        assert_eq!(
-            gemini_generate_content_timeout("gemini-4-argon").as_secs(),
-            CONFIG.gemini.argon_request_timeout_secs
         );
         assert_eq!(
             gemini_image_generation_timeout().as_secs(),

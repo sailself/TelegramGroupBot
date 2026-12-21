@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -334,7 +335,7 @@ impl Digest {
         }
     }
 
-    pub(super) fn markdown(&self) -> String {
+    fn markdown(&self) -> String {
         let mut output = String::new();
         for section in Section::ALL {
             let entries = self.entries(section);
@@ -354,6 +355,30 @@ impl Digest {
             output.push('\n');
         }
         output
+    }
+
+    /// Scope folding to the generated detail. An empty range keeps the body
+    /// readable when the model provides no usable digest to show above it.
+    pub(super) fn compose_summary(
+        &self,
+        preface: &str,
+        body: &str,
+    ) -> Option<(String, Range<usize>)> {
+        let digest = self.markdown();
+        if digest.is_empty() && body.trim().is_empty() {
+            return None;
+        }
+        let mut markdown = String::with_capacity(preface.len() + digest.len() + body.len());
+        markdown.push_str(preface);
+        markdown.push_str(&digest);
+        let start = markdown.len();
+        markdown.push_str(body);
+        let end = if digest.is_empty() {
+            start
+        } else {
+            markdown.len()
+        };
+        Some((markdown, start..end))
     }
 
     pub(super) fn publish(
@@ -670,7 +695,7 @@ async fn summarize_window(
     };
     let id = snapshot.resolve_default(capabilities)?;
     let _permit = state.acquire_heavy_command_permit().await;
-    let clock = WallClock::start().for_gemini_pipeline(id == "gemini", true);
+    let clock = WallClock::start();
     let model = clock
         .run(ResolvedTextModel::prepare(&id, &mut snapshot, None))
         .await?;
@@ -688,7 +713,6 @@ async fn summarize_window(
                 return Err(error);
             };
             WallClock::start()
-                .for_gemini_pipeline(matches!(stand_in.model, ResolvedTextModel::Gemini), true)
                 .run(super::tldr_single_call(
                     &stand_in.model,
                     &messages,
@@ -698,13 +722,14 @@ async fn summarize_window(
         }
     };
     let (body, digest) = Digest::extract(&summary, chat, &messages);
-    let text = format!("{}{body}", digest.markdown());
-    if text.trim().is_empty() {
+    let preface = format!("## {}\n\n", action.label());
+    let Some((text, detail_range)) = digest.compose_summary(&preface, &body) else {
         anyhow::bail!("empty digest window summary");
-    }
+    };
     Ok(job.store(
         ids,
-        ResponseContent::new(format!("## {}\n\n{text}", action.label()))
+        ResponseContent::new(text)
+            .with_digest_folding(detail_range)
             .with_notice(notice)
             .with_model(label),
     ))
@@ -750,8 +775,43 @@ mod tests {
 
     #[test]
     fn malformed_footer_leaves_the_plain_summary_available() {
-        let (body, digest) = Digest::extract("Summary\n```digest\n{broken", ChatId(1), &[]);
-        assert_eq!(body, "Summary");
-        assert!(digest.markdown().is_empty());
+        let summary = "## 一、群聊主要内容汇总\n\n详细内容";
+        let broken = format!("{summary}\n```digest\n{{broken");
+        let (body, digest) = Digest::extract(&broken, ChatId(1), &[]);
+        let (text, details) = digest.compose_summary("", &body).unwrap();
+        assert_eq!(text, summary);
+        assert!(details.is_empty());
+    }
+
+    #[test]
+    fn detail_range_excludes_the_preface_source_digest_and_followup() {
+        let chat = ChatId(-1001234567890);
+        let summary = "## 一、群聊主要内容汇总\n\n详细内容\n\n## 二、主要参与者及其观点\n\n观点";
+        let model_text = format!(
+            "{summary}\n\n```digest\n{{\"topics\":[{0}],\"decisions\":[{0}],\"questions\":[{0}]}}\n```",
+            r#"{"title":"话题","detail":"细节","message_ids":[60]}"#,
+        );
+        let (body, digest) = Digest::extract(&model_text, chat, &[message(chat, 60)]);
+        let preface = "## 上一个时段\n\n";
+        let footer = "\n\n回复这条消息并使用 `/q 你的问题`，可以继续追问。";
+        let (mut markdown, details) = digest.compose_summary(preface, &body).unwrap();
+        markdown.push_str(footer);
+
+        let visible = &markdown[..details.start];
+        assert!(visible.starts_with(preface));
+        let topics = visible.find("### 主要话题\n").unwrap();
+        let decisions = visible.find("### 已做决定\n").unwrap();
+        let questions = visible.find("### 待解问题\n").unwrap();
+        assert!(topics < decisions && decisions < questions);
+        assert!(visible.contains("https://t.me/c/1234567890/60"));
+        assert_eq!(&markdown[details.clone()], summary);
+        assert_eq!(&markdown[details.end..], footer);
+    }
+
+    #[test]
+    fn title_alone_is_not_a_window_summary() {
+        assert!(Digest::default()
+            .compose_summary("## 总结新消息\n\n", " \n")
+            .is_none());
     }
 }

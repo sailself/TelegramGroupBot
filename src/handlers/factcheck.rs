@@ -389,7 +389,6 @@ async fn run_factcheck(
     model: ChosenAgentModel,
 ) -> Result<()> {
     let chat_id = job.chat_id;
-    let uses_pro = job.media_summary.total > 0;
     let failure_text = status_with_note(
         "Failed to fact-check this message. Please try again.",
         job.status_note.as_deref(),
@@ -412,7 +411,7 @@ async fn run_factcheck(
             let _chat_action =
                 start_chat_action_heartbeat(bot.clone(), chat_id, ChatAction::Typing);
 
-            let clock = WallClock::start().for_gemini_pipeline(id == "gemini", uses_pro);
+            let clock = WallClock::start();
             let final_model = clock
                 .run(ResolvedTextModel::prepare(&id, &mut snapshot, None))
                 .await?;
@@ -437,10 +436,7 @@ async fn run_factcheck(
                         job.status_note.as_deref(),
                     )
                     .await;
-                    let clock = WallClock::start().for_gemini_pipeline(
-                        matches!(stand_in.model, ResolvedTextModel::Gemini),
-                        uses_pro,
-                    );
+                    let clock = WallClock::start();
                     job.check(&bot, status_message_id, &clock, &stand_in.model)
                         .await?
                 }
@@ -449,6 +445,7 @@ async fn run_factcheck(
             let (response_text, response_model) = response;
             let report = crate::utils::text::truncate_to_chars(&response_text, 12000).to_string();
             let response_with_model = ResponseContent::new(response_text)
+                .with_factcheck_folding()
                 .with_model(response_model)
                 .with_notice(job.status_note);
 
@@ -591,6 +588,20 @@ mod tests {
         assert!(rendered.contains("<selected_passage>"));
         assert!(rendered.contains("default to Chinese"));
         assert!(rendered.contains("ja"));
+    }
+
+    #[test]
+    fn factcheck_prompts_keep_the_verdict_table_ahead_of_detailed_evidence() {
+        for prompt in [
+            FACTCHECK_SYSTEM_PROMPT,
+            crate::prompts::FACTCHECK_SYNTHESIS_PROMPT,
+        ] {
+            assert!(prompt.contains("level-one heading"));
+            let summary = prompt.find("## 一、逐项核查").unwrap();
+            let evidence = prompt.find("## 二、证据与纠正").unwrap();
+            assert!(summary < evidence);
+            assert!(prompt[summary..evidence].contains("claim/verdict table"));
+        }
     }
 
     #[test]

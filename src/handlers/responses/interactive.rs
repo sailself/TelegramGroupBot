@@ -15,8 +15,8 @@ use crate::utils::telegram::{retry_after_only, retry_telegram};
 use crate::utils::ttl_cache::TtlCache;
 
 use super::{
-    accept_unchanged, format_rejected, needs_overflow_delivery, rich, rich_format_rejected,
-    ResponseContent,
+    accept_unchanged, format_rejected, needs_overflow_delivery, rich_format_rejected,
+    rich_messages_unsupported, ResponseContent,
 };
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -239,7 +239,7 @@ pub(crate) async fn update_private_response(
     response: &ResponseContent,
 ) -> Result<()> {
     let visible = response.plain_text(false);
-    if let Some(rich) = rich::render(response, needs_overflow_delivery(&visible, TEXT_LIMIT)) {
+    for rich in response.rich_variants(needs_overflow_delivery(&visible, TEXT_LIMIT)) {
         let result = timeout(
             EDIT_TIMEOUT,
             retry_telegram("edit private rich panel", || {
@@ -249,7 +249,15 @@ pub(crate) async fn update_private_response(
         )
         .await?;
         match result {
-            Err(error) if rich_format_rejected(&error) => {}
+            Err(error) if rich_messages_unsupported(&error) => {
+                tracing::warn!(
+                    "Private rich messages are unavailable; falling back to HTML: {error}"
+                );
+                break;
+            }
+            Err(error) if rich_format_rejected(&error) => {
+                tracing::warn!("Private rich panel format was rejected: {error}");
+            }
             result => return accept_unchanged(result),
         }
     }
@@ -308,6 +316,73 @@ mod tests {
         ]);
         let bot = Bot::new("123:test").set_api_url(server.base_url());
         assert_eq!(open_private_panel(&bot, &callback()).await.unwrap(), None);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn earlier_digest_uses_private_native_folds() {
+        let server = TestServer::new(vec![ExpectedRequest::new(
+            "POST",
+            "/bot123:test/EditEphemeralMessageText",
+            response_with_status(200, br#"{"ok":true,"result":true}"#.to_vec()),
+        )
+        .with_body_fragment(b"rich_message")
+        .with_body_fragment(b"<h2>Earlier</h2>")
+        .with_body_fragment(b"<details><summary>1. Discussion</summary><p>Details</p></details>")
+        .with_body_fragment(b"name=\"ephemeral_message_id\"\r\n\r\n13")
+        .with_body_fragment(b"name=\"receiver_user_id\"\r\n\r\n10")]);
+        let bot = Bot::new("123:test").set_api_url(server.base_url());
+        let index = "## Earlier\n\n### Topics\n\n- Reports\n\n";
+        let body = "## 1. Discussion\n\nDetails";
+        let report = ResponseContent::new(format!("{index}{body}"))
+            .with_digest_folding(index.len()..index.len() + body.len());
+        update_private_response(
+            &bot,
+            &callback(),
+            ChatId(-23),
+            EphemeralMessageId(13),
+            &report,
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsupported_private_rich_panel_skips_unfolded_rich_retry() {
+        let server = TestServer::new(vec![
+            ExpectedRequest::new(
+                "POST",
+                "/bot123:test/EditEphemeralMessageText",
+                response_with_status(
+                    400,
+                    br#"{"ok":false,"error_code":400,"description":"Bad Request: rich messages are not supported"}"#.to_vec(),
+                ),
+            )
+            .with_body_fragment(b"rich_message")
+            .with_body_fragment(b"<details><summary>1. Discussion</summary>"),
+            ExpectedRequest::new(
+                "POST",
+                "/bot123:test/EditEphemeralMessageText",
+                response_with_status(200, br#"{"ok":true,"result":true}"#.to_vec()),
+            )
+            .with_body_fragment(b"parse_mode")
+            .with_body_fragment(b"<b>Earlier</b>"),
+        ]);
+        let bot = Bot::new("123:test").set_api_url(server.base_url());
+        let index = "## Earlier\n\n### Topics\n\n- Reports\n\n";
+        let body = "## 1. Discussion\n\nDetails";
+        let report = ResponseContent::new(format!("{index}{body}"))
+            .with_digest_folding(index.len()..index.len() + body.len());
+        update_private_response(
+            &bot,
+            &callback(),
+            ChatId(-23),
+            EphemeralMessageId(13),
+            &report,
+        )
+        .await
+        .unwrap();
         server.join().unwrap();
     }
 
