@@ -482,14 +482,40 @@ impl std::fmt::Display for QaRequestSummary {
     }
 }
 
-fn build_mode_system_prompt(request: &PendingQRequest) -> String {
-    let language = request.telegram_language_code.as_deref();
-    match request.mode {
+pub(super) fn build_mode_system_prompt_with_rich(
+    mode: QaCommandMode,
+    language: Option<&str>,
+    rich_messages: bool,
+) -> String {
+    let mut prompt = match mode {
         QaCommandMode::Standard => build_system_prompt(language),
         QaCommandMode::Quick => build_quick_system_prompt(language),
         QaCommandMode::ChatContext => build_chat_context_system_prompt(language),
         // Chat search builds its own prompt around the result target.
-        QaCommandMode::ChatSearch => String::new(),
+        QaCommandMode::ChatSearch => return String::new(),
+    };
+    if rich_messages {
+        prompt.push_str(crate::prompts::QA_RICH_GUIDANCE);
+    }
+    prompt
+}
+
+fn build_mode_system_prompt(request: &PendingQRequest) -> String {
+    build_mode_system_prompt_with_rich(
+        request.mode,
+        request.telegram_language_code.as_deref(),
+        CONFIG.telegram.q_rich_messages,
+    )
+}
+
+pub(super) fn qa_fold_end(response: &str, mode: QaCommandMode) -> usize {
+    if mode == QaCommandMode::Quick {
+        response
+            .trim_end()
+            .strip_suffix(QUICK_SEARCH_FOOTER)
+            .map_or(response.len(), |body| body.trim_end().len())
+    } else {
+        response.len()
     }
 }
 
@@ -875,8 +901,13 @@ async fn deliver_answer(
 
     let mut answer_insert = (request.mode == QaCommandMode::Standard)
         .then(|| answer_message_insert(state, request, response.clone()));
+    let end = qa_fold_end(&response, request.mode);
     let response_text = append_quick_search_footer(response, request.mode, quick_search_attempted);
-    let mut content = ResponseContent::new(response_text);
+    let mut content = ResponseContent::new(response_text).with_qa_delivery(
+        CONFIG.telegram.q_rich_messages,
+        end,
+        CONFIG.telegram.q_fold_max_chars,
+    );
     if !model.model_id().is_empty() {
         content = content.with_model(model.result_display_name(
             snapshot,
@@ -942,6 +973,53 @@ async fn deliver_answer(
 mod draft_tests {
     use super::*;
     use crate::test_support::{response_with_status, ExpectedRequest, TestServer};
+
+    #[test]
+    fn build_mode_system_prompt_respects_rich_flag_and_mode() {
+        for mode in [
+            QaCommandMode::Standard,
+            QaCommandMode::Quick,
+            QaCommandMode::ChatContext,
+        ] {
+            let enabled = build_mode_system_prompt_with_rich(mode, Some("en"), true);
+            let disabled = build_mode_system_prompt_with_rich(mode, Some("en"), false);
+            assert!(enabled.ends_with(crate::prompts::QA_RICH_GUIDANCE));
+            assert!(!disabled.contains(crate::prompts::QA_RICH_GUIDANCE));
+        }
+        assert!(
+            build_mode_system_prompt_with_rich(QaCommandMode::ChatSearch, Some("en"), true)
+                .is_empty()
+        );
+        assert!(
+            build_mode_system_prompt_with_rich(QaCommandMode::ChatSearch, Some("en"), false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn qa_fold_end_excludes_quick_search_footer_when_present() {
+        let answer = format!("Short answer.\n\n{QUICK_SEARCH_FOOTER}");
+        assert_eq!(qa_fold_end(&answer, QaCommandMode::Standard), answer.len());
+        assert_eq!(
+            qa_fold_end(&answer, QaCommandMode::ChatContext),
+            answer.len()
+        );
+        assert_eq!(qa_fold_end("Plain.", QaCommandMode::Quick), "Plain.".len());
+        assert_eq!(
+            &answer[..qa_fold_end(&answer, QaCommandMode::Quick)],
+            "Short answer."
+        );
+        let trailing = format!("Short answer.\n\n{QUICK_SEARCH_FOOTER}   \n");
+        assert_eq!(
+            &trailing[..qa_fold_end(&trailing, QaCommandMode::Quick)],
+            "Short answer."
+        );
+        let appended = append_quick_search_footer("Answer.".into(), QaCommandMode::Quick, true);
+        assert_eq!(
+            &appended[..qa_fold_end(&appended, QaCommandMode::Quick)],
+            "Answer."
+        );
+    }
 
     #[test]
     fn answer_delivery_error_reports_ambiguous_delivery_status() {

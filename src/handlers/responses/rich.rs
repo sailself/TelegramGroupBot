@@ -23,8 +23,24 @@ enum FoldRender {
     Unsupported,
 }
 
+#[cfg(test)]
 pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<RenderedRich> {
-    let folds = sections::folds(&response.markdown, response.folding);
+    let adaptive_fold = match response.folding {
+        super::Folding::Adaptive { max_chars, .. } => response.exceeds_visible_limits(max_chars),
+        _ => false,
+    };
+    render_with_policy(response, overflowing, adaptive_fold)
+}
+
+pub(super) fn render_with_policy(
+    response: &ResponseContent,
+    overflowing: bool,
+    adaptive_fold: bool,
+) -> Option<RenderedRich> {
+    let folds = match response.folding {
+        super::Folding::Adaptive { .. } if !adaptive_fold => Vec::new(),
+        folding => sections::folds(&response.markdown, folding),
+    };
     if folds.is_empty() {
         return render_unfolded(response, overflowing).map(|message| RenderedRich {
             message,
@@ -36,21 +52,19 @@ pub(super) fn render(response: &ResponseContent, overflowing: bool) -> Option<Re
             message,
             folded: true,
         }),
-        FoldRender::RetryUnfolded => {
-            render_unfolded(response, overflowing).map(|message| RenderedRich {
-                message,
-                folded: false,
-            })
-        }
+        FoldRender::RetryUnfolded => render_unfolded(response, true).map(|message| RenderedRich {
+            message,
+            folded: false,
+        }),
         FoldRender::Unsupported => None,
     }
 }
 
 pub(super) fn render_unfolded(
     response: &ResponseContent,
-    overflowing: bool,
+    allow_plain: bool,
 ) -> Option<InputRichMessage> {
-    match render_with_folds(response, overflowing, Vec::new()) {
+    match render_with_folds(response, allow_plain, Vec::new()) {
         FoldRender::Ready(message) => Some(message),
         FoldRender::RetryUnfolded | FoldRender::Unsupported => None,
     }
@@ -58,7 +72,7 @@ pub(super) fn render_unfolded(
 
 fn render_with_folds(
     response: &ResponseContent,
-    overflowing: bool,
+    allow_plain: bool,
     folds: Vec<sections::Fold>,
 ) -> FoldRender {
     let has_folds = !folds.is_empty();
@@ -73,7 +87,7 @@ fn render_with_folds(
     let mut bytes = 0;
     let mut blocks = 0;
     let mut depth = 0;
-    let mut structured = overflowing;
+    let mut structured = false;
     let mut table = None;
     let mut link_open = false;
     let mut in_quote = false;
@@ -82,6 +96,10 @@ fn render_with_folds(
     let mut folds = folds.into_iter().peekable();
     let mut fold_end = None;
     let mut in_summary = false;
+    // Track generated summaries separately so their overhead can fall back
+    // to the original rich answer when it alone exceeds a Telegram limit.
+    let mut summary_bytes = 0;
+    let mut summary_blocks = 0;
     if let Some(notice) = &response.notice {
         bytes += notice.len();
         blocks += 1;
@@ -103,6 +121,21 @@ fn render_with_folds(
         if depth == 0 && fold_end.is_some_and(|end| range.start >= end) {
             html.push_str("</details>");
             fold_end = None;
+        }
+        if depth == 0 {
+            if let Some(fold) =
+                folds.next_if(|fold| fold.heading.is_empty() && fold.heading.start == range.start)
+            {
+                if fold_end.is_some() || range.start >= fold.end {
+                    return FoldRender::RetryUnfolded;
+                }
+                let summary = "Read more";
+                summary_bytes += summary.len();
+                summary_blocks += 1;
+                structured = true;
+                fold_end = Some(fold.end);
+                let _ = write!(html, "<details><summary>{summary}</summary>");
+            }
         }
         match event {
             Event::Start(tag) => {
@@ -383,10 +416,14 @@ fn render_with_folds(
         push_escaped_lines(&mut html, label);
         html.push_str("</footer>");
     }
-    if !structured || bytes == 0 || bytes > MAX_TEXT_BYTES || blocks > MAX_BLOCKS {
+    if (!structured && !allow_plain) || bytes == 0 || bytes > MAX_TEXT_BYTES || blocks > MAX_BLOCKS
+    {
         return FoldRender::Unsupported;
     }
-    if html.len() > MAX_TEXT_BYTES * 2 {
+    if bytes + summary_bytes > MAX_TEXT_BYTES
+        || blocks + summary_blocks > MAX_BLOCKS
+        || html.len() > MAX_TEXT_BYTES * 2
+    {
         return if has_folds {
             FoldRender::RetryUnfolded
         } else {
@@ -561,6 +598,50 @@ mod tests {
         assert!(render(&ResponseContent::new("好".repeat(12_000)), true).is_none());
         assert!(render(&ResponseContent::new("# block\n\n".repeat(501)), true).is_none());
         assert!(render(&ResponseContent::new("plain short text"), false).is_none());
+    }
+
+    #[test]
+    fn adaptive_folds_keep_intro_notice_and_quick_footer_visible() {
+        let body = "内容".repeat(64);
+        let answer = format!("摘要\n\n**{body}**\n\n## Sources\n\n{body}");
+        let response = ResponseContent::new(format!("{answer}\n\nQuick footer"))
+            .with_notice(Some("Notice".into()))
+            .with_model("Test")
+            .with_qa_delivery(true, answer.len(), 80);
+        let unfolded = ResponseContent::new(format!("{answer}\n\nQuick footer"))
+            .with_notice(Some("Notice".into()))
+            .with_model("Test")
+            .with_qa_delivery(true, answer.len(), 500);
+        assert!(!render(&unfolded, false).unwrap().folded);
+        let expected = format!(
+            "<p>Notice</p><p>摘要</p><details><summary>Read more</summary><p><b>{body}</b></p></details>\
+             <details><summary>Sources</summary><p>{body}</p></details><p>Quick footer</p><footer>Model: Test</footer>"
+        );
+        // Adaptive folding is decoupled from overflowing (TELEGRAM_MAX_LENGTH).
+        let below_overflow = render(&response, false).unwrap();
+        assert!(below_overflow.folded);
+        assert_eq!(below_overflow.message.html.unwrap(), expected);
+        let rendered = render(&response, true).unwrap();
+        assert!(rendered.folded);
+        assert_eq!(rendered.message.html.unwrap(), expected);
+    }
+
+    #[test]
+    fn generated_summary_overhead_retries_unfolded_at_rich_limits() {
+        for answer in [
+            format!("a\n\n{}", "b".repeat(MAX_TEXT_BYTES - 1)),
+            "paragraph\n\n".repeat(MAX_BLOCKS),
+        ] {
+            let end = answer.len();
+            let response = ResponseContent::new(answer).with_qa_delivery(true, end, 80);
+            assert!(!sections::folds(&response.markdown, response.folding).is_empty());
+            let rendered = render(&response, false).unwrap();
+            assert!(!rendered.folded);
+            assert_eq!(
+                rendered.message.html,
+                render_unfolded(&response, true).unwrap().html
+            );
+        }
     }
 
     #[test]
