@@ -12,7 +12,9 @@ use crate::db::models::MessageInsert;
 use crate::db::search::derive_search_provenance;
 use crate::handlers::content::create_telegraph_answer;
 use crate::state::AppState;
-use crate::utils::markdown::{markdown_to_plain_text, markdown_to_telegram_html};
+use crate::utils::markdown::{
+    markdown_plain_text_metrics, markdown_to_plain_text, markdown_to_telegram_html,
+};
 use crate::utils::telegram::{retry_after_only, retry_telegram};
 use crate::utils::text::{push_escaped_html, truncate_to_chars};
 
@@ -48,14 +50,14 @@ async fn edit_text_with_retry(
     accept_unchanged(result)
 }
 
-/// Only the requesting command knows which parts of a report are optional.
-/// Digest offsets refer to the original UTF-8 Markdown, excluding its index
-/// and any trailing navigation hint or infographic link.
+/// Offsets refer to the original UTF-8 Markdown, excluding navigation hints,
+/// infographic links and the quick-search footer from foldable content.
 #[derive(Clone, Copy)]
 enum Folding {
     None,
     Factcheck,
     Digest { start: usize, end: usize },
+    Adaptive { end: usize, max_chars: usize },
 }
 
 struct TelegraphFallback {
@@ -69,6 +71,7 @@ pub struct ResponseContent {
     pub markdown: String,
     pub model_label: Option<String>,
     notice: Option<String>,
+    rich_enabled: bool,
     folding: Folding,
     telegraph_fallback: Option<TelegraphFallback>,
 }
@@ -78,6 +81,7 @@ impl ResponseContent {
             markdown: markdown.into(),
             model_label: None,
             notice: None,
+            rich_enabled: true,
             folding: Folding::None,
             telegraph_fallback: None,
         }
@@ -102,6 +106,12 @@ impl ResponseContent {
             lead,
             followup_html,
         });
+        self
+    }
+
+    pub(crate) fn with_qa_delivery(mut self, enabled: bool, end: usize, max_chars: usize) -> Self {
+        self.rich_enabled = enabled;
+        self.folding = Folding::Adaptive { end, max_chars };
         self
     }
 
@@ -130,52 +140,138 @@ impl ResponseContent {
         &self,
         overflow: bool,
     ) -> impl Iterator<Item = teloxide::types::InputRichMessage> + '_ {
-        let first = rich::render(self, overflow);
+        let adaptive_fold = match self.folding {
+            Folding::Adaptive { max_chars, .. } if self.rich_enabled => {
+                self.exceeds_visible_limits(max_chars)
+            }
+            _ => false,
+        };
+        self.rich_variants_for(overflow, adaptive_fold)
+    }
+
+    fn rich_variants_for(
+        &self,
+        overflow: bool,
+        adaptive_fold: bool,
+    ) -> impl Iterator<Item = teloxide::types::InputRichMessage> + '_ {
+        let first = if self.rich_enabled {
+            rich::render_with_policy(self, overflow, adaptive_fold)
+        } else {
+            None
+        };
         let folded = first.as_ref().is_some_and(|rendered| rendered.folded);
         first.map(|rendered| rendered.message).into_iter().chain(
             folded
                 .then_some(self)
                 .into_iter()
-                .filter_map(move |response| rich::render_unfolded(response, overflow)),
+                .filter_map(|response| rich::render_unfolded(response, true)),
         )
     }
 
-    fn plain_text(&self, include_link_destinations: bool) -> String {
-        let rendered = markdown_to_plain_text(&self.markdown, include_link_destinations);
-        let extra = self.notice.as_ref().map_or(0, |n| n.len() + 2)
-            + self.model_label.as_ref().map_or(0, |l| l.len() + 9);
-        if extra == 0 {
-            return rendered;
-        }
-        let mut out = String::with_capacity(rendered.len() + extra);
+    fn visible_plain_text_counts(&self, stop_chars: usize, stop_lines: usize) -> (usize, usize) {
+        let mut fixed_chars = 0usize;
+        let mut fixed_newlines = 0usize;
         if let Some(notice) = &self.notice {
-            out.push_str(notice);
-            out.push_str("\n\n");
+            fixed_chars += notice.chars().count() + 2;
+            fixed_newlines += notice.bytes().filter(|&b| b == b'\n').count() + 2;
         }
-        out.push_str(&rendered);
         if let Some(label) = &self.model_label {
-            let _ = write!(out, "\n\nModel: {label}");
+            fixed_chars += 9 + label.chars().count();
+            fixed_newlines += 2 + label.bytes().filter(|&b| b == b'\n').count();
+            let extra = usize::from(!label.ends_with('\n'));
+            let min_lines = fixed_newlines + extra;
+            if fixed_chars > stop_chars || min_lines > stop_lines {
+                return (fixed_chars, min_lines);
+            }
+            let body = markdown_plain_text_metrics(
+                &self.markdown,
+                stop_chars - fixed_chars,
+                (stop_lines + 1).saturating_sub(min_lines),
+            );
+            let lines = if body.chars == 0 {
+                min_lines
+            } else {
+                fixed_newlines + (body.lines - 1) + extra
+            };
+            return (fixed_chars + body.chars, lines);
         }
-        out
+        if self.notice.is_some() {
+            if fixed_chars > stop_chars || fixed_newlines > stop_lines {
+                return (fixed_chars, fixed_newlines);
+            }
+            let body = markdown_plain_text_metrics(
+                &self.markdown,
+                stop_chars - fixed_chars,
+                stop_lines - fixed_newlines,
+            );
+            return (fixed_chars + body.chars, fixed_newlines + body.lines);
+        }
+        let body = markdown_plain_text_metrics(&self.markdown, stop_chars, stop_lines);
+        (body.chars, body.lines)
+    }
+
+    pub(super) fn exceeds_visible_limits(&self, max_chars: usize) -> bool {
+        let (chars, lines) = self.visible_plain_text_counts(max_chars, OVERFLOW_LINE_LIMIT);
+        lines > OVERFLOW_LINE_LIMIT || chars > max_chars
+    }
+
+    fn delivery_limits(&self, overflow_max_chars: usize) -> (bool, bool) {
+        let fold_max_chars = match self.folding {
+            Folding::Adaptive { max_chars, .. } if self.rich_enabled => Some(max_chars),
+            _ => None,
+        };
+        let stop_chars =
+            fold_max_chars.map_or(overflow_max_chars, |fold| overflow_max_chars.max(fold));
+        let (chars, lines) = self.visible_plain_text_counts(stop_chars, OVERFLOW_LINE_LIMIT);
+        let overflow = lines > OVERFLOW_LINE_LIMIT || chars > overflow_max_chars;
+        let adaptive_fold =
+            fold_max_chars.is_some_and(|fold| lines > OVERFLOW_LINE_LIMIT || chars > fold);
+        (overflow, adaptive_fold)
+    }
+
+    fn plain_text(&self, include_link_destinations: bool) -> String {
+        let mut rendered = markdown_to_plain_text(&self.markdown, include_link_destinations);
+        match (&self.notice, &self.model_label) {
+            (None, None) => rendered,
+            (None, Some(label)) => {
+                let _ = write!(rendered, "\n\nModel: {label}");
+                rendered
+            }
+            (Some(notice), label) => {
+                let extra = notice.len() + 2 + label.as_ref().map_or(0, |l| l.len() + 9);
+                let mut out = String::with_capacity(rendered.len() + extra);
+                out.push_str(notice);
+                out.push_str("\n\n");
+                out.push_str(&rendered);
+                if let Some(label) = label {
+                    let _ = write!(out, "\n\nModel: {label}");
+                }
+                out
+            }
+        }
     }
     fn html(&self) -> String {
-        let rendered = markdown_to_telegram_html(&self.markdown);
-        let extra = self.notice.as_ref().map_or(0, |n| n.len() + 16)
-            + self.model_label.as_ref().map_or(0, |l| l.len() + 16);
-        if extra == 0 {
-            return rendered;
+        let mut rendered = markdown_to_telegram_html(&self.markdown);
+        match (&self.notice, &self.model_label) {
+            (None, None) => rendered,
+            (None, Some(label)) => {
+                rendered.push_str("\n\nModel: ");
+                push_escaped_html(&mut rendered, label);
+                rendered
+            }
+            (Some(notice), label) => {
+                let extra = notice.len() + 16 + label.as_ref().map_or(0, |l| l.len() + 16);
+                let mut out = String::with_capacity(rendered.len() + extra);
+                push_escaped_html(&mut out, notice);
+                out.push_str("\n\n");
+                out.push_str(&rendered);
+                if let Some(label) = label {
+                    out.push_str("\n\nModel: ");
+                    push_escaped_html(&mut out, label);
+                }
+                out
+            }
         }
-        let mut out = String::with_capacity(rendered.len() + extra);
-        if let Some(notice) = &self.notice {
-            push_escaped_html(&mut out, notice);
-            out.push_str("\n\n");
-        }
-        out.push_str(&rendered);
-        if let Some(label) = &self.model_label {
-            out.push_str("\n\nModel: ");
-            push_escaped_html(&mut out, label);
-        }
-        out
     }
 }
 
@@ -183,8 +279,9 @@ const OVERFLOW_LINE_LIMIT: usize = 22;
 
 /// Whether a response is too long for a single Telegram message and should
 /// go to Telegraph (or be truncated when Telegraph is unavailable).
+#[cfg(test)]
 fn needs_overflow_delivery(response: &str, max_chars: usize) -> bool {
-    response.lines().count() > OVERFLOW_LINE_LIMIT || response.chars().count() > max_chars
+    response.lines().nth(OVERFLOW_LINE_LIMIT).is_some() || response.chars().nth(max_chars).is_some()
 }
 
 /// Plain-text fallback used when Telegraph publishing fails.
@@ -221,8 +318,8 @@ pub(crate) async fn send_response_with_keyboard(
     keyboard: Option<&InlineKeyboardMarkup>,
 ) -> Result<()> {
     let max_chars = CONFIG.telegram.max_length;
-    let overflow = needs_overflow_delivery(&response.plain_text(false), max_chars);
-    for rich in response.rich_variants(overflow) {
+    let (overflow, adaptive_fold) = response.delivery_limits(max_chars);
+    for rich in response.rich_variants_for(overflow, adaptive_fold) {
         let result = retry_telegram("edit_message_text", || {
             let request = bot
                 .edit_message_text(chat_id, message_id)
@@ -273,8 +370,8 @@ pub(crate) async fn send_new_response(
 ) -> Result<MessageId> {
     let reply = ReplyParameters::new(reply_to).allow_sending_without_reply();
     let max_chars = CONFIG.telegram.max_length;
-    let overflow = needs_overflow_delivery(&response.plain_text(false), max_chars);
-    for rich in response.rich_variants(overflow) {
+    let (overflow, adaptive_fold) = response.delivery_limits(max_chars);
+    for rich in response.rich_variants_for(overflow, adaptive_fold) {
         let result = retry_after_only("send_rich_message", || {
             let request = bot
                 .send_rich_message(chat_id, rich.clone())
@@ -628,6 +725,131 @@ mod delivery_tests {
         assert_eq!(report.markdown, REPORT);
         assert_eq!(report.plain_text(true), full.plain_text(true));
         assert_eq!(report.html(), full.html());
+    }
+
+    #[tokio::test]
+    async fn disabled_qa_rich_delivery_goes_directly_to_legacy_edit_and_send() {
+        const OK: &[u8] = br#"{"ok":true,"result":{"message_id":11,"date":100,"chat":{"id":-23,"type":"group","title":"Group"},"text":"Sent"}}"#;
+        let server = TestServer::new(vec![
+            telegram("EditMessageText", 200, OK).with_body_fragment(b"<b>Answer</b>"),
+            telegram("SendMessage", 200, OK).with_body_fragment(b"<b>Answer</b>"),
+            telegram("EditMessageText", 200, OK).with_body_fragment(b"https://telegra.ph/qa"),
+        ]);
+        let bot = Bot::new("123:test").set_api_url(server.base_url());
+        let text = "## Answer\n\nShort.";
+        let limit = CONFIG.telegram.max_length;
+        let short = ResponseContent::new(text).with_qa_delivery(false, text.len(), limit);
+        let chat = ChatId(-23);
+        let id = MessageId(11);
+        send_response(&bot, chat, id, &short, "QA").await.unwrap();
+        assert_eq!(
+            send_new_response(&bot, chat, MessageId(8), None, &short, "QA")
+                .await
+                .unwrap(),
+            id
+        );
+        let markdown = format!("Answer.\n\n## Proof\n\n{}", "detail\n".repeat(24));
+        let long = ResponseContent::new(&markdown)
+            .with_qa_delivery(false, markdown.len(), limit)
+            .with_telegraph_fallback("https://telegra.ph/qa", "Read", None);
+        send_response(&bot, chat, id, &long, "QA").await.unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn qa_folds_only_beyond_visible_limits_and_keeps_fallback_content() {
+        let text = format!("Answer.\n\n## Proof\n\n{}", "证".repeat(100));
+        let original = ResponseContent::new(&text);
+        let visible = original.plain_text(false);
+        let limit = visible.chars().count();
+        for (max_chars, folded) in [(limit, false), (limit - 1, true)] {
+            let content = ResponseContent::new(&text).with_qa_delivery(true, text.len(), max_chars);
+            let overflow = needs_overflow_delivery(&visible, max_chars);
+            let mut variants = content.rich_variants(overflow);
+            let html = variants.next().unwrap().html.unwrap();
+            assert_eq!(html.contains("<details><summary>Proof</summary>"), folded);
+            if folded {
+                assert!(variants
+                    .next()
+                    .unwrap()
+                    .html
+                    .unwrap()
+                    .contains("<h2>Proof</h2>"));
+            }
+            assert!(variants.next().is_none());
+            assert_eq!(content.html(), original.html());
+            assert_eq!(content.plain_text(true), original.plain_text(true));
+        }
+    }
+
+    #[test]
+    fn exceeds_visible_limits_matches_plain_text_overflow_check() {
+        let link = format!("Intro [src](https://example.com/{})", "x".repeat(400));
+        let table = "| A | B |\n|---|---|\n| 你好 | 世界 |";
+        let markdowns = ["", "  \n\n ", "hello\nworld", link.as_str(), table];
+        let notices = [None, Some("Note"), Some("Line 1\nLine 2")];
+        let labels = [None, Some("gemini"), Some("gemini\n"), Some("m\nline2")];
+        for md in markdowns {
+            for notice in notices {
+                for label in labels {
+                    let mut content =
+                        ResponseContent::new(md).with_notice(notice.map(str::to_string));
+                    if let Some(label) = label {
+                        content = content.with_model(label);
+                    }
+                    let plain = content.plain_text(false);
+                    let len = plain.chars().count();
+                    for limit in [0, len.saturating_sub(1), len, len + 1] {
+                        assert_eq!(
+                            content.exceeds_visible_limits(limit),
+                            needs_overflow_delivery(&plain, limit),
+                            "md={md:?} notice={notice:?} label={label:?} limit={limit} plain={plain:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn folded_prose_retries_as_rich_even_below_telegram_max_length() {
+        let body = "x".repeat(240);
+        let text = format!("Answer.\n\n{body}");
+        let original = ResponseContent::new(&text);
+        let content = ResponseContent::new(&text).with_qa_delivery(true, text.len(), 100);
+        assert_eq!(content.delivery_limits(4000), (false, true));
+        assert!(original.rich_variants(false).next().is_none());
+        let mut variants = content.rich_variants(false);
+        assert!(variants.next().unwrap().html.unwrap().contains("<details>"));
+        assert_eq!(
+            variants.next().unwrap().html.unwrap(),
+            format!("<p>Answer.</p><p>{body}</p>")
+        );
+        assert!(variants.next().is_none());
+        assert_eq!(content.html(), original.html());
+        assert_eq!(content.plain_text(true), original.plain_text(true));
+    }
+
+    #[tokio::test]
+    async fn qa_folds_between_fold_threshold_and_telegram_max_length() {
+        const OK: &[u8] = br#"{"ok":true,"result":{"message_id":11,"date":100,"chat":{"id":-23,"type":"group","title":"Group"},"text":"Sent"}}"#;
+        let markdown = format!("Answer.\n\n## Proof\n\n{}", "证".repeat(120));
+        let rich_content =
+            ResponseContent::new(&markdown).with_qa_delivery(true, markdown.len(), 100);
+        let (overflow, adaptive_fold) = rich_content.delivery_limits(4000);
+        assert!(!overflow);
+        assert!(adaptive_fold);
+
+        let disabled = ResponseContent::new(&markdown).with_qa_delivery(false, markdown.len(), 100);
+        assert_eq!(disabled.delivery_limits(4000), (false, false));
+
+        let server = TestServer::new(vec![telegram("EditMessageText", 200, OK)
+            .with_body_fragment(b"<details><summary>Proof</summary>")]);
+        let bot = Bot::new("123:test").set_api_url(server.base_url());
+        send_response(&bot, ChatId(-23), MessageId(11), &rich_content, "QA")
+            .await
+            .unwrap();
+        server.join().unwrap();
     }
 
     #[tokio::test]

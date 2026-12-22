@@ -15,8 +15,8 @@ use crate::utils::telegram::{retry_after_only, retry_telegram};
 use crate::utils::ttl_cache::TtlCache;
 
 use super::{
-    accept_unchanged, format_rejected, needs_overflow_delivery, rich_format_rejected,
-    rich_messages_unsupported, ResponseContent,
+    accept_unchanged, format_rejected, rich_format_rejected, rich_messages_unsupported,
+    ResponseContent,
 };
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -238,8 +238,7 @@ pub(crate) async fn update_private_response(
     panel: EphemeralMessageId,
     response: &ResponseContent,
 ) -> Result<()> {
-    let visible = response.plain_text(false);
-    for rich in response.rich_variants(needs_overflow_delivery(&visible, TEXT_LIMIT)) {
+    for rich in response.rich_variants(response.exceeds_visible_limits(TEXT_LIMIT)) {
         let result = timeout(
             EDIT_TIMEOUT,
             retry_telegram("edit private rich panel", || {

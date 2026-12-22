@@ -113,6 +113,8 @@ pub struct TelegramConfig {
     pub publish_bot_commands: bool,
     pub enable_bot_to_bot_auto_q: bool,
     pub max_length: usize,
+    pub q_rich_messages: bool,
+    pub q_fold_max_chars: usize,
     pub media_group_max_items: usize,
     pub support_message: String,
     pub support_link: String,
@@ -673,6 +675,8 @@ fn load_telegram() -> Result<TelegramConfig> {
         publish_bot_commands: env_bool("PUBLISH_BOT_COMMANDS", false),
         enable_bot_to_bot_auto_q: env_bool("ENABLE_BOT_TO_BOT_AUTO_Q", false),
         max_length: env_parsed("TELEGRAM_MAX_LENGTH", 4000_usize),
+        q_rich_messages: env_bool("TELEGRAM_Q_RICH_MESSAGES", true),
+        q_fold_max_chars: env_parsed("TELEGRAM_Q_FOLD_MAX_CHARS", 700_usize),
         media_group_max_items: env_parsed("MEDIA_GROUP_MAX_ITEMS", 256_usize).max(1),
         support_message: env_string(
             "SUPPORT_MESSAGE",
@@ -1178,6 +1182,50 @@ mod tests {
         let config = load_gemini();
         assert_eq!(config.max_output_tokens, 65536);
         assert_eq!(config.request_timeout_secs, 240);
+    }
+
+    #[test]
+    fn telegram_folding_config_defaults_and_overrides() {
+        struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.1 {
+                        Some(value) => std::env::set_var(self.0, value),
+                        None => std::env::remove_var(self.0),
+                    }
+                }
+            }
+        }
+        fn restore_guard(name: &'static str) -> RestoreEnv {
+            RestoreEnv(name, std::env::var_os(name))
+        }
+
+        let _lock = lock_env_and_force_config();
+        let _restore = [
+            restore_guard("TELEGRAM_MAX_LENGTH"),
+            restore_guard("TELEGRAM_Q_RICH_MESSAGES"),
+            restore_guard("TELEGRAM_Q_FOLD_MAX_CHARS"),
+        ];
+        unsafe {
+            std::env::remove_var("TELEGRAM_MAX_LENGTH");
+            std::env::remove_var("TELEGRAM_Q_RICH_MESSAGES");
+            std::env::remove_var("TELEGRAM_Q_FOLD_MAX_CHARS");
+        }
+        let defaults = load_telegram().expect("default telegram config");
+        assert_eq!(defaults.max_length, 4000);
+        assert!(defaults.q_rich_messages);
+        assert_eq!(defaults.q_fold_max_chars, 700);
+
+        let _env = [
+            set_env_var_for_test("TELEGRAM_MAX_LENGTH", "2500"),
+            set_env_var_for_test("TELEGRAM_Q_RICH_MESSAGES", "false"),
+            set_env_var_for_test("TELEGRAM_Q_FOLD_MAX_CHARS", "900"),
+        ];
+        let overrides = load_telegram().expect("overridden telegram config");
+        assert_eq!(overrides.max_length, 2500);
+        assert!(!overrides.q_rich_messages);
+        assert_eq!(overrides.q_fold_max_chars, 900);
     }
 
     // Environment variables are process-wide; hold this lock for the whole

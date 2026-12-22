@@ -296,20 +296,24 @@ fn trim_in_place(mut s: String) -> String {
     s
 }
 
-/// Plain text for fallback; omit destinations when measuring visible text.
-pub fn markdown_to_plain_text(input: &str, include_link_destinations: bool) -> String {
-    let mut out = String::with_capacity(input.len());
+fn for_each_plain_text_piece(
+    input: &str,
+    include_link_destinations: bool,
+    mut visit: impl FnMut(&str) -> std::ops::ControlFlow<()>,
+) {
     for event in Parser::new_ext(
         input,
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
     ) {
-        match event {
-            Event::Text(text) | Event::Code(text) | Event::Html(text) => out.push_str(&text),
-            Event::SoftBreak | Event::HardBreak => out.push('\n'),
-            Event::Start(Tag::Item) => out.push_str("• "),
-            Event::End(Tag::Link(_, url, _)) if include_link_destinations => {
-                let _ = write!(out, " ({url})");
-            }
+        let flow = match event {
+            Event::Text(text) | Event::Code(text) | Event::Html(text) => visit(&text),
+            Event::SoftBreak | Event::HardBreak => visit("\n"),
+            Event::Start(Tag::Item) => visit("• "),
+            Event::End(Tag::Link(_, url, _)) if include_link_destinations => visit(" (")
+                .is_continue()
+                .then(|| visit(&url))
+                .filter(std::ops::ControlFlow::is_continue)
+                .map_or(std::ops::ControlFlow::Break(()), |_| visit(")")),
             Event::End(
                 Tag::Paragraph
                 | Tag::Heading(..)
@@ -317,15 +321,94 @@ pub fn markdown_to_plain_text(input: &str, include_link_destinations: bool) -> S
                 | Tag::BlockQuote
                 | Tag::List(_)
                 | Tag::Table(_),
-            ) => out.push_str("\n\n"),
-            Event::End(Tag::Item | Tag::TableHead | Tag::TableRow) => out.push('\n'),
-            Event::End(Tag::TableCell) => out.push_str(" | "),
-            Event::Rule => out.push_str("\n———\n"),
-            Event::TaskListMarker(checked) => out.push_str(if checked { "[x] " } else { "[ ] " }),
-            _ => {}
+            ) => visit("\n\n"),
+            Event::End(Tag::Item | Tag::TableHead | Tag::TableRow) => visit("\n"),
+            Event::End(Tag::TableCell) => visit(" | "),
+            Event::Rule => visit("\n———\n"),
+            Event::TaskListMarker(checked) => visit(if checked { "[x] " } else { "[ ] " }),
+            _ => std::ops::ControlFlow::Continue(()),
+        };
+        if flow.is_break() {
+            break;
         }
     }
+}
+
+/// Plain text for fallback; omit destinations when measuring visible text.
+pub fn markdown_to_plain_text(input: &str, include_link_destinations: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for_each_plain_text_piece(input, include_link_destinations, |piece| {
+        out.push_str(piece);
+        std::ops::ControlFlow::Continue(())
+    });
     trim_in_place(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlainTextMetrics {
+    pub chars: usize,
+    pub lines: usize,
+}
+
+#[derive(Default)]
+struct TrimmedPlainTextCounter {
+    chars: usize,
+    lines: usize,
+    pending_chars: usize,
+    pending_newlines: usize,
+}
+
+impl TrimmedPlainTextCounter {
+    fn push(
+        &mut self,
+        piece: &str,
+        max_chars: usize,
+        max_lines: usize,
+    ) -> std::ops::ControlFlow<()> {
+        for ch in piece.chars() {
+            if ch.is_whitespace() {
+                if self.lines == 0 {
+                    continue;
+                }
+                self.pending_chars += 1;
+                if ch == '\n' {
+                    self.pending_newlines += 1;
+                }
+            } else {
+                if self.lines == 0 {
+                    self.chars = 1;
+                    self.lines = 1;
+                } else {
+                    self.chars += self.pending_chars + 1;
+                    self.lines += self.pending_newlines;
+                    self.pending_chars = 0;
+                    self.pending_newlines = 0;
+                }
+                if self.chars > max_chars || self.lines > max_lines {
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+/// Count trimmed visible text without building a plain-text copy or including
+/// link destinations. Counting stops after either limit is exceeded. The
+/// Markdown parser still performs its own first pass and allocates internally.
+pub fn markdown_plain_text_metrics(
+    input: &str,
+    max_chars: usize,
+    max_lines: usize,
+) -> PlainTextMetrics {
+    let mut counter = TrimmedPlainTextCounter::default();
+    for_each_plain_text_piece(input, false, |piece| {
+        counter.push(piece, max_chars, max_lines)
+    });
+    PlainTextMetrics {
+        chars: counter.chars,
+        lines: counter.lines,
+    }
 }
 
 /// Render a Markdown table as a monospace, `|`-aligned grid meant to sit
@@ -386,7 +469,7 @@ pub fn markdown_to_telegram_html(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::markdown_to_telegram_html;
+    use super::{markdown_plain_text_metrics, markdown_to_plain_text, markdown_to_telegram_html};
 
     #[test]
     fn bold_italic_code_and_links_render_as_telegram_tags() {
@@ -450,5 +533,41 @@ mod tests {
         assert!(pre_body.contains("link (https://x.y)"));
         assert!(!pre_body.contains("<b>"));
         assert!(!pre_body.contains("<a "));
+    }
+
+    #[test]
+    fn plain_text_metrics_match_rendered_counts_and_stop_early() {
+        let long_link = format!("[short](https://example.com/{})", "x".repeat(500));
+        let samples = [
+            "",
+            "   \n\n\t  ",
+            "\n\n  hello  \n\n",
+            "line1\r\nline2\r\n\r\n",
+            "bare\rcarriage return",
+            "你好，世界\n\n第二段",
+            long_link.as_str(),
+            "| A | B |\n|---|---|\n| 1 | 2 |\n\n- one\n- two\n\n```rust\nlet x = 1;\n```\n\n---",
+        ];
+        for sample in samples {
+            let rendered = markdown_to_plain_text(sample, false);
+            let expected_chars = rendered.chars().count();
+            let expected_lines = rendered.lines().count();
+            let metrics = markdown_plain_text_metrics(sample, usize::MAX, usize::MAX);
+            assert_eq!(
+                (metrics.chars, metrics.lines),
+                (expected_chars, expected_lines),
+                "sample: {sample:?}"
+            );
+            for max_chars in [0, expected_chars.saturating_sub(1), expected_chars] {
+                for max_lines in [0, expected_lines.saturating_sub(1), expected_lines] {
+                    let bounded = markdown_plain_text_metrics(sample, max_chars, max_lines);
+                    assert_eq!(
+                        bounded.chars > max_chars || bounded.lines > max_lines,
+                        expected_chars > max_chars || expected_lines > max_lines,
+                        "sample={sample:?} max_chars={max_chars} max_lines={max_lines}"
+                    );
+                }
+            }
+        }
     }
 }
