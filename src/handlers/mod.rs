@@ -13,6 +13,7 @@ pub mod mysong;
 pub mod persona;
 pub(crate) mod picker;
 pub mod qa;
+pub(crate) mod recap;
 pub mod responses;
 pub(crate) mod social;
 pub mod tldr;

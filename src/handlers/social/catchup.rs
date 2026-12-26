@@ -141,7 +141,11 @@ fn button_key(chat: ChatId, button: MessageId) -> String {
 
 /// Older Bot API servers may ignore the ephemeral parameter and send a public
 /// message. Only neutral placeholders use SendMessage, even on callback.
-fn private_id(sent: &Message, chat: ChatId, owner: UserId) -> Option<EphemeralMessageId> {
+pub(crate) fn private_id(
+    sent: &Message,
+    chat: ChatId,
+    owner: UserId,
+) -> Option<EphemeralMessageId> {
     if sent.id.0 != 0
         || sent.chat.id != chat
         || sent.receiver_user().is_some_and(|user| user.id != owner)

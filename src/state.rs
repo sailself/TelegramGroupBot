@@ -387,6 +387,8 @@ struct MediaGroupState {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) recaps: Arc<crate::recaps::RecapStore>,
+    pub(crate) recap_requests: PendingRequests<crate::handlers::recap::Pending>,
     pub(crate) picker_menus: PendingRequests<crate::handlers::picker::SharedMenu>,
     pub(crate) answer_drafts: crate::handlers::answer_draft::DraftRegistry,
     pub(crate) pending_social_catchups: PendingRequests<crate::handlers::social::PendingCatchup>,
@@ -418,6 +420,10 @@ impl Drop for WaiterGuard<'_> {
 impl AppState {
     pub fn new(db: Database, bot_user_id: i64, bot_username_lower: String) -> Self {
         AppState {
+            recaps: Arc::new(crate::recaps::RecapStore::new(
+                CONFIG.db.recap_dir.clone().into(),
+            )),
+            recap_requests: PendingRequests::new(),
             db,
             bot_user_id,
             bot_username_lower,

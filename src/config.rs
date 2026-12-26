@@ -123,6 +123,7 @@ pub struct TelegramConfig {
 /// Access control: the admin whitelist file and which commands it gates.
 #[derive(Debug, Clone)]
 pub struct AccessConfig {
+    pub recap_owner_id: Option<i64>,
     pub whitelist_file_path: String,
     pub access_controlled_commands: Vec<String>,
     pub rate_limit_seconds: u64,
@@ -131,6 +132,7 @@ pub struct AccessConfig {
 /// SQLite connection and write-queue tuning.
 #[derive(Debug, Clone)]
 pub struct DbConfig {
+    pub recap_dir: String,
     pub url: String,
     pub max_connections: u32,
     pub queue_capacity: usize,
@@ -686,6 +688,20 @@ fn load_telegram() -> Result<TelegramConfig> {
     })
 }
 
+fn parse_optional_owner_id(raw: Option<&str>) -> Option<i64> {
+    let value = raw?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    match value.parse::<i64>() {
+        Ok(id) => Some(id),
+        Err(err) => {
+            warn!("Invalid RECAP_OWNER_ID={value:?}: {err}; failing closed");
+            Some(0)
+        }
+    }
+}
+
 fn load_access() -> AccessConfig {
     let access_controlled_commands = env::var("ACCESS_CONTROLLED_COMMANDS")
         .ok()
@@ -699,6 +715,7 @@ fn load_access() -> AccessConfig {
         .unwrap_or_default();
 
     AccessConfig {
+        recap_owner_id: parse_optional_owner_id(env::var("RECAP_OWNER_ID").ok().as_deref()),
         whitelist_file_path: env_string("WHITELIST_FILE_PATH", "allowed_chat.txt"),
         access_controlled_commands,
         rate_limit_seconds: env_parsed("RATE_LIMIT_SECONDS", 15_u64),
@@ -707,6 +724,7 @@ fn load_access() -> AccessConfig {
 
 fn load_db() -> DbConfig {
     DbConfig {
+        recap_dir: env_string("RECAP_DIR", "data/recaps"),
         url: env_string("DATABASE_URL", "sqlite://bot.db"),
         max_connections: env_parsed("DB_MAX_CONNECTIONS", 5_u32).max(1),
         queue_capacity: env_parsed("DB_QUEUE_CAPACITY", 2048_usize).max(1),
@@ -1716,6 +1734,16 @@ mod tests {
         let result = Config::load();
         let config = result.expect("loopback Ollama endpoint should be accepted");
         assert_eq!(config.ollama.base_url, "http://localhost:11434/v1");
+    }
+
+    #[test]
+    fn parse_optional_owner_id_treats_blank_as_unset_and_invalid_as_closed() {
+        assert_eq!(parse_optional_owner_id(None), None);
+        assert_eq!(parse_optional_owner_id(Some("")), None);
+        assert_eq!(parse_optional_owner_id(Some("   ")), None);
+        assert_eq!(parse_optional_owner_id(Some("123456789")), Some(123456789));
+        assert_eq!(parse_optional_owner_id(Some(" 42 ")), Some(42));
+        assert_eq!(parse_optional_owner_id(Some("bad")), Some(0));
     }
 
     #[test]

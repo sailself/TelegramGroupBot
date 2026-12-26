@@ -5,7 +5,7 @@ mod quiz;
 pub(crate) mod scores;
 mod vote;
 
-pub(crate) use catchup::{catchup_callback, catchup_handler, PendingCatchup};
+pub(crate) use catchup::{catchup_callback, catchup_handler, private_id, PendingCatchup};
 pub(crate) use quiz::quiz_handler;
 pub(crate) use vote::{digest_vote, vote_callback, vote_handler, PendingSocialVote};
 

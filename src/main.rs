@@ -16,6 +16,7 @@ mod db;
 mod handlers;
 mod llm;
 mod prompts;
+mod recaps;
 mod state;
 #[cfg(test)]
 mod test_support;
@@ -51,7 +52,15 @@ mod command {
     #[command(rename_rule = "lowercase")]
     pub(super) enum Command {
         #[command(description = "介绍AI小喵和可用指令")]
-        Start,
+        Start(String),
+        #[command(description = "选择本次聊天的年度回顾")]
+        Recap,
+        #[command(description = "私下领取你在本次聊天中的 2026 年画像")]
+        My2026(String),
+        #[command(description = "打开本群的 2026 年画卷")]
+        Group2026,
+        #[command(rename = "recap_reload", description = "重新加载年鉴（所有者私聊）")]
+        RecapReload(String),
         #[command(description = "查看帮助与指令说明")]
         Help,
         #[command(description = "汇总最近 N 条消息（默认 100 条，可用 /tldr 50 指定数量）")]
@@ -137,7 +146,8 @@ type HandlerResult = Result<(), Box<dyn Error + Send + Sync>>;
 
 /// Commands that parse and appear in `/help` but are never published to
 /// Telegram's default-scope menu: hidden aliases and admin-only tooling.
-const UNPUBLISHED_BOT_COMMANDS: [&str; 10] = [
+const UNPUBLISHED_BOT_COMMANDS: [&str; 11] = [
+    "recap_reload",
     "img2",
     "vid2",
     "status",
@@ -219,6 +229,15 @@ async fn main() -> HandlerResult {
     dotenv().ok();
     let _guards = init_logging();
 
+    // A local, owner-only cover preview never starts the normal bot, opens
+    // its chat database, publishes a command menu or requests model output.
+    if let Some(mode) = std::env::args().nth(1) {
+        if matches!(mode.as_str(), "--recap-preview" | "--check-recap-preview") {
+            handlers::recap::preview::run(mode == "--check-recap-preview").await?;
+            return Ok(());
+        }
+    }
+
     let bot = Bot::new(CONFIG.telegram.bot_token.clone());
     let me = bot.get_me().await?;
     let bot_user_id = i64::try_from(me.id.0).unwrap_or_default();
@@ -233,8 +252,28 @@ async fn main() -> HandlerResult {
     let state = AppState::new(db.clone(), bot_user_id, bot_username_lower);
 
     handlers::access::load_whitelist();
+    let has_recaps = if std::path::Path::new(&CONFIG.db.recap_dir)
+        .join("2026/current.json")
+        .exists()
+    {
+        match state.recaps.reload().await {
+            Ok(count) => {
+                info!("Loaded {count} yearbook reports");
+                count > 0
+            }
+            Err(_) => {
+                warn!("Yearbook validation failed; normal bot commands remain available");
+                false
+            }
+        }
+    } else {
+        false
+    };
     if CONFIG.telegram.publish_bot_commands {
-        let commands = published_bot_commands(CONFIG.gemini_api_available());
+        let mut commands = published_bot_commands(CONFIG.gemini_api_available());
+        if !has_recaps {
+            commands.retain(|c| !matches!(c.command.as_str(), "recap" | "my2026" | "group2026"));
+        }
         info!(
             "Publishing {} bot commands to Telegram because PUBLISH_BOT_COMMANDS=true; \
              this replaces the default-scope command list managed by BotFather",
@@ -318,7 +357,19 @@ async fn handle_command(
     // Light commands answer inline; everything else runs on its own task so
     // the dispatcher keeps draining updates while the LLM works.
     match command {
-        Command::Start => handlers::help::start_handler(bot, message).await?,
+        Command::Start(payload) if payload.trim().starts_with("recap_") => {
+            spawn_logged(
+                "recap handoff",
+                handlers::recap::redeem(bot, state, message, payload),
+            );
+        }
+        Command::Start(_) => handlers::help::start_handler(bot, message).await?,
+        Command::Recap | Command::Group2026 | Command::My2026(_) | Command::RecapReload(_) => {
+            spawn_logged(
+                "recap",
+                handlers::recap::command(bot, state, message, command),
+            );
+        }
         Command::Help => handlers::help::help_handler(bot, message).await?,
         Command::Support => handlers::help::support_handler(bot, message).await?,
         Command::Catchup(arg) => {
@@ -525,6 +576,9 @@ async fn handle_callback_query(bot: Bot, state: AppState, query: CallbackQuery) 
 
 fn dispatch_selection(bot: Bot, state: AppState, query: CallbackQuery) {
     match query.data.as_deref() {
+        Some(data) if data.starts_with("recap:") => {
+            spawn_logged("recap picker", handlers::recap::callback(bot, state, query));
+        }
         Some("quiz:scores") => {
             spawn_logged("quiz scores", handlers::social::scores::show(bot, query));
         }
@@ -661,6 +715,20 @@ mod tests {
         spawn_logged("test", async { Err::<(), _>(anyhow::anyhow!("boom")) })
             .await
             .expect("a failing handler must not abort the task");
+    }
+
+    #[test]
+    fn yearbook_commands_preserve_start_and_keep_reload_private() {
+        let parse = |s| <Command as BotCommands>::parse(s, "test_bot").unwrap();
+        assert!(matches!(parse("/start"), Command::Start(s) if s.is_empty()));
+        assert!(matches!(parse("/start recap_abc"), Command::Start(s) if s == "recap_abc"));
+        assert!(matches!(parse("/my2026@test_bot"), Command::My2026(s) if s.is_empty()));
+        assert!(matches!(parse("/group2026"), Command::Group2026));
+        assert!(matches!(parse("/recap"), Command::Recap));
+        assert!(matches!(parse("/recap_reload"), Command::RecapReload(_)));
+        assert!(!published_bot_commands(true)
+            .iter()
+            .any(|c| c.command == "recap_reload"));
     }
 
     #[test]

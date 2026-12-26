@@ -127,6 +127,18 @@ pub fn load_whitelist() {
     let _ = whitelist();
 }
 
+/// Never grant reload privileges through a whitelisted group. With a shared
+/// user whitelist the operator must identify the owner explicitly.
+pub(crate) fn recap_owner(user: i64) -> bool {
+    let Some(ids) = whitelist() else { return false };
+    user > 0
+        && ids.contains(&user)
+        && match CONFIG.access.recap_owner_id {
+            Some(owner) => user == owner,
+            None => ids.iter().filter(|id| **id > 0).count() == 1,
+        }
+}
+
 pub(crate) fn message_user_id(message: &Message) -> i64 {
     message
         .from
