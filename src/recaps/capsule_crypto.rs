@@ -52,9 +52,10 @@ fn decode_hex_32(raw: &str) -> Option<Zeroizing<[u8; KEY_LEN]>> {
         return None;
     }
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    for (dst, pair) in key.iter_mut().zip(raw.as_bytes().chunks_exact(2)) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
+    let (pairs, _) = raw.as_bytes().as_chunks::<2>();
+    for (dst, &[high, low]) in key.iter_mut().zip(pairs) {
+        let hi = hex_nibble(high)?;
+        let lo = hex_nibble(low)?;
         *dst = (hi << 4) | lo;
     }
     Some(key)

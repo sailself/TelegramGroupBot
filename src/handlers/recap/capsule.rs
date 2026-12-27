@@ -634,7 +634,7 @@ pub(super) async fn callback(bot: Bot, state: AppState, query: CallbackQuery) ->
                         Ok(plaintext) => {
                             let text = Zeroizing::new(format!(
                                 "💌 你的 2026 时光胶囊：\n\n{}",
-                                &*plaintext
+                                *plaintext
                             ));
                             send_protected(&bot, dest, &text, None).await
                         }
@@ -973,8 +973,7 @@ pub(crate) async fn try_handle_dm_input(
                         )
                         .await?;
                     guard.finish_with(None);
-                    let text =
-                        Zeroizing::new(format!("💌 你的 2026 时光胶囊：\n\n{}", &*plaintext));
+                    let text = Zeroizing::new(format!("💌 你的 2026 时光胶囊：\n\n{}", *plaintext));
                     send_protected(bot, dest, &text, None).await?;
                 }
                 Err(_) => {
