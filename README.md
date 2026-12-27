@@ -13,6 +13,8 @@ A Rust rewrite of TelegramGroupHelperBot focused on performance and lower resour
 - Writes structured JSON logs to `logs/bot.jsonl` and `logs/timing.jsonl`.
 
 ## Commands
+
+- `/recap` opens the annual recap picker (including the encrypted 2026 Time Capsule in DM). `/group2026` shows the current group's yearbook with style switching and an optional Lyria group OST button. `/my2026` replies directly in the group with folded sections (or protected in DM for private-chat portraits). `/guess2026 [1–5] [--ranked]` launches native quiz polls from the group's pre-reviewed 2026 trivia bank. Reports require an [offline edition](scripts/recap_2026/README.md). Recaps and OST lyrics never use the public Telegraph fallback.
 - `/tldr [N]` - Summarize recent stored chat history or reply to start at that message. When a digest is available, topics, decisions and open questions stay visible. Tap a numbered title to expand its full section. Topic, decision and open-question buttons appear when the model supplies matching source IDs. Tap to privately inspect excerpts and original messages. The requester can draft a poll for confirmation or summarize an earlier window or new messages privately, up to 100 at a time. Reply with `/q` to ask about the summary.
 - `/catchup` - Private group digest since your last stored activity. This uses your last message as a proxy for where you left off. It scans up to 400 missed messages and selects up to 32, prioritizing direct replies and mentions. On groups where direct private delivery is unavailable, tap the requester-only button. The digest is never published to the group as a fallback.
 - `/vote Which photo should we use?` - Reply to a cached album of at least two photos to publish an anonymous visual poll immediately. Without an album, `/vote [direction]` drafts an anonymous poll from recent discussion or replied text. Only the requester can confirm publication.
@@ -210,6 +212,9 @@ The container defaults to `DATABASE_URL=sqlite:///data/bot.db`. Mount `./data` t
 - `LOG_LEVEL` - Logging level (`error`, `warn`, `info`, `debug`, `trace`). Default: `info`.
 - `PUBLISH_BOT_COMMANDS` - When `true`, publish the built-in command list on startup via Telegram `setMyCommands`. Default: `false`.
   - Warning: Telegram treats this as a replacement for the default-scope command list. Leave it `false` if you manage commands in BotFather.
+- `RECAP_DIR` - Independent, optional yearbook directory. Defaults to `data/recaps`. Use `/recap_reload` in the owner's DM after swapping an edition. The Telegram menu refreshes at startup.
+- `RECAP_OWNER_ID` - Individually whitelisted user permitted to reload or suspend editions. Defaults to the sole positive ID in the whitelist. Configure explicitly if there are several.
+- `RECAP_CAPSULE_KEY` - Optional 32-byte hex or base64 master key for standard-encrypted 2026 Time Capsules (DM-only). Passphrase mode (`Argon2id` + `ChaCha20-Poly1305`) works even when unset; passphrases are processed transiently in memory and never persisted to disk or logs.
 - `ENABLE_BOT_TO_BOT_AUTO_Q` - When `true`, auto-Q responds to another bot that mentions this bot or replies to this bot. This still ignores this bot's own messages. Default: `false`.
 - `MEDIA_GROUP_MAX_ITEMS` - Max cached media groups kept in memory at once. Default: `256`.
 - `MAX_TOOL_CONTEXT_ITEMS` - Max selected chat-search hits returned in the final `/s` response. Default: `10`.

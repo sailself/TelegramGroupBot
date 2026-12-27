@@ -123,6 +123,7 @@ pub struct TelegramConfig {
 /// Access control: the admin whitelist file and which commands it gates.
 #[derive(Debug, Clone)]
 pub struct AccessConfig {
+    pub recap_owner_id: Option<i64>,
     pub whitelist_file_path: String,
     pub access_controlled_commands: Vec<String>,
     pub rate_limit_seconds: u64,
@@ -131,6 +132,8 @@ pub struct AccessConfig {
 /// SQLite connection and write-queue tuning.
 #[derive(Debug, Clone)]
 pub struct DbConfig {
+    pub recap_dir: String,
+    pub recap_capsule_key: String,
     pub url: String,
     pub max_connections: u32,
     pub queue_capacity: usize,
@@ -686,6 +689,20 @@ fn load_telegram() -> Result<TelegramConfig> {
     })
 }
 
+fn parse_optional_owner_id(raw: Option<&str>) -> Option<i64> {
+    let value = raw?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    match value.parse::<i64>() {
+        Ok(id) => Some(id),
+        Err(err) => {
+            warn!("Invalid RECAP_OWNER_ID={value:?}: {err}; failing closed");
+            Some(0)
+        }
+    }
+}
+
 fn load_access() -> AccessConfig {
     let access_controlled_commands = env::var("ACCESS_CONTROLLED_COMMANDS")
         .ok()
@@ -699,6 +716,7 @@ fn load_access() -> AccessConfig {
         .unwrap_or_default();
 
     AccessConfig {
+        recap_owner_id: parse_optional_owner_id(env::var("RECAP_OWNER_ID").ok().as_deref()),
         whitelist_file_path: env_string("WHITELIST_FILE_PATH", "allowed_chat.txt"),
         access_controlled_commands,
         rate_limit_seconds: env_parsed("RATE_LIMIT_SECONDS", 15_u64),
@@ -707,6 +725,8 @@ fn load_access() -> AccessConfig {
 
 fn load_db() -> DbConfig {
     DbConfig {
+        recap_dir: env_string("RECAP_DIR", "data/recaps"),
+        recap_capsule_key: env_string("RECAP_CAPSULE_KEY", ""),
         url: env_string("DATABASE_URL", "sqlite://bot.db"),
         max_connections: env_parsed("DB_MAX_CONNECTIONS", 5_u32).max(1),
         queue_capacity: env_parsed("DB_QUEUE_CAPACITY", 2048_usize).max(1),
@@ -1110,6 +1130,7 @@ impl Config {
             self.telegraph.access_token.as_str(),
             self.cwd_pw.api_key.as_str(),
             self.telegram.bot_token.as_str(),
+            self.db.recap_capsule_key.as_str(),
         ]
         .into_iter()
         .map(str::trim)
@@ -1719,14 +1740,31 @@ mod tests {
     }
 
     #[test]
+    fn parse_optional_owner_id_treats_blank_as_unset_and_invalid_as_closed() {
+        assert_eq!(parse_optional_owner_id(None), None);
+        assert_eq!(parse_optional_owner_id(Some("")), None);
+        assert_eq!(parse_optional_owner_id(Some("   ")), None);
+        assert_eq!(parse_optional_owner_id(Some("123456789")), Some(123456789));
+        assert_eq!(parse_optional_owner_id(Some(" 42 ")), Some(42));
+        assert_eq!(parse_optional_owner_id(Some("bad")), Some(0));
+    }
+
+    #[test]
     fn secret_values_include_every_provider_credential() {
         let mut config = (*CONFIG).clone();
         config.ollama.api_key = "ollama-secret".to_string();
         config.img2.api_key = "img2-secret".to_string();
         config.vid2.api_key = "vid2-secret".to_string();
         config.telegram.bot_token = "bot-secret".to_string();
+        config.db.recap_capsule_key = "capsule-secret".to_string();
         let secrets = config.secret_values();
-        for expected in ["ollama-secret", "img2-secret", "vid2-secret", "bot-secret"] {
+        for expected in [
+            "ollama-secret",
+            "img2-secret",
+            "vid2-secret",
+            "bot-secret",
+            "capsule-secret",
+        ] {
             assert!(secrets.contains(&expected), "missing {expected}");
         }
     }
