@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from archive import Calendar, Message
 from editor import edit, gemini
-from recap import approvals, read, save_review, write
+from recap import approvals, publish, read, save_review, write
 
 FAKE_AGENT = """
 import json,sys
@@ -39,9 +39,18 @@ elif stage=="quarter":
 elif stage=="writer":
     content=dict(data["baseline"])
     del content["cutoff"],content["art_sha256"]
+    content.pop("group_public", None)
+    if sys.argv[1]=="phase1-only":
+        content.pop("scene_core", None)
+        content.pop("song_prompt", None)
+    if sys.argv[1]=="forged-public":
+        content["group_public"]=True
     fields=["title","intro","image_prompt","closing"]
     for key in ("sections","motifs"):
         fields.extend(f"{key}.{i}" for i in range(len(content[key])))
+    for opt in ("scene_core","song_prompt"):
+        if opt in content:
+            fields.append(opt)
     result={"content":content,"citations":{field:["m1"] for field in fields}}
     if sys.argv[1]=="missing-citation":
         del result["citations"]["title"]
@@ -241,6 +250,98 @@ class EditorTests(unittest.TestCase):
         write(checkpoint, content)
         with self.assertRaisesRegex(ValueError, "changed checkpoint"):
             edit(self.args)
+
+    def test_group_edit_preserves_phase2_fields_and_survives_publish(self):
+        import sqlite3
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            review = root / "review"
+            review.mkdir()
+            agent = root / "fake.py"
+            agent.write_text(FAKE_AGENT, encoding="utf-8")
+            cal = Calendar(ZoneInfo("UTC"), date(2026, 12, 24))
+            rows = [
+                Message(1, 10, datetime(2026, 1, 2, 20, 0, tzinfo=timezone.utc), "早", None),
+                Message(2, 11, datetime(2026, 1, 12, 20, 5, tzinfo=timezone.utc), "晚", 1),
+                Message(3, 12, datetime(2026, 1, 15, 20, 10, tzinfo=timezone.utc), "来啦", 2),
+                Message(4, 10, datetime(2026, 1, 15, 20, 12, tzinfo=timezone.utc), "嗯", 3),
+                Message(5, 11, datetime(2026, 1, 15, 20, 14, tzinfo=timezone.utc), "好", 4),
+                Message(6, 12, datetime(2026, 1, 16, 11, 0, tzinfo=timezone.utc), "再见", 5),
+            ]
+            from archive import reply_edges
+
+            edges, missing = reply_edges(rows)
+            idx = [
+                save_review(
+                    review,
+                    1,
+                    ("group", -10, 0),
+                    cal,
+                    rows,
+                    edges,
+                    missing,
+                    {},
+                    {},
+                    "tea",
+                    [],
+                    {},
+                )
+            ]
+            write(review / "index.json", idx)
+            original = read(review / "0001.json")
+            self.assertTrue(original["content"]["scene_core"])
+            self.assertTrue(original["content"]["song_prompt"])
+            self.assertTrue(original["quiz_questions"])
+
+            args = SimpleNamespace(
+                review=review,
+                only="0001",
+                model="test",
+                run=True,
+                command=[sys.executable, str(agent), "phase1-only"],
+            )
+            edit(args)
+            candidate = read(review / "edits" / "0001.json")
+            self.assertEqual(
+                candidate["content"]["scene_core"], original["content"]["scene_core"]
+            )
+            self.assertEqual(
+                candidate["content"]["song_prompt"], original["content"]["song_prompt"]
+            )
+            self.assertEqual(candidate["quiz_questions"], original["quiz_questions"])
+
+            shutil.copyfile(review / "edits" / "0001.json", review / "0001.json")
+            approvals(SimpleNamespace(review=review, only=["0001"]))
+            output = root / "out"
+            publish(
+                SimpleNamespace(review=review, edition="ed_phase2", output=output)
+            )
+            db = sqlite3.connect(output / "ed_phase2.sqlite")
+            raw_json = db.execute(
+                "SELECT content_json FROM reports WHERE scope_kind='group'"
+            ).fetchone()[0]
+            published_content = json.loads(raw_json)
+            self.assertEqual(
+                published_content["scene_core"], original["content"]["scene_core"]
+            )
+            self.assertEqual(
+                published_content["song_prompt"], original["content"]["song_prompt"]
+            )
+            quiz_count = db.execute("SELECT count(*) FROM quiz_questions").fetchone()[0]
+            self.assertEqual(quiz_count, len(original["quiz_questions"]))
+            db.close()
+
+    def test_writer_cannot_forge_group_public_and_preserves_false(self):
+        original = read(self.review / "0001.json")
+        self.assertIs(original["content"]["group_public"], False)
+        self.args.command[-1] = "forged-public"
+        with self.assertRaises(ValueError):
+            edit(self.args)
+        self.args.command[-1] = "ok"
+        edit(self.args)
+        candidate = read(self.review / "edits" / "0001.json")
+        self.assertIs(candidate["content"]["group_public"], False)
 
 
 if __name__ == "__main__":

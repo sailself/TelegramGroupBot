@@ -1,5 +1,7 @@
 """Chinese copy grounded in scoped facts. Raw sentences stay in the review files."""
 
+from datetime import date, timedelta
+
 from archive import require
 from rankings import standings
 
@@ -9,7 +11,308 @@ SETTINGS = {
     "coop": ("《我们共同存档的这一年》", "俯瞰手绘合作冒险地图，四季地形和小小营地"),
     "city": ("《这座城，靠回声点灯》", "黄昏的河边小城，拱桥，石板路，暖色灯光"),
 }
+SONG_STYLES = {
+    "tavern": (
+        "Indie folk ballad, warm acoustic guitar, upright bass, soft brushed snare, "
+        "accordion accent, 78 BPM, cozy winter tavern ambiance. "
+        "Chinese lyrics with gentle storytelling vocals. "
+        "Structure: [Intro][Verse][Chorus][Bridge][Outro]. "
+        "Theme: {theme_hint}. Grounded in {active_days} active days and peak hour {peak_hour:02d}:00. "
+        "Keep lyrics reflective, nostalgic, and communal; no usernames, IDs, or direct quotes."
+    ),
+    "tea": (
+        "Lo-fi acoustic jazz-pop, mellow Rhodes electric piano, nylon-string guitar, "
+        "soft cello, warm late-night tea house ambiance, 82 BPM. "
+        "Chinese lyrics with intimate calm vocals. "
+        "Structure: [Intro][Verse][Chorus][Bridge][Outro]. "
+        "Theme: {theme_hint}. Grounded in {active_days} active days and peak hour {peak_hour:02d}:00. "
+        "Keep lyrics serene, warm, and unhurried; no usernames, IDs, or direct quotes."
+    ),
+    "coop": (
+        "Nostalgic chiptune-folk adventure anthem, wooden flute, pizzicato strings, "
+        "warm 8-bit arpeggios, tambourine pulse, 108 BPM, uplifting campfire spirit. "
+        "Chinese lyrics with cheerful ensemble vocals. "
+        "Structure: [Intro][Verse][Chorus][Bridge][Outro]. "
+        "Theme: {theme_hint}. Grounded in {active_days} active days and peak hour {peak_hour:02d}:00. "
+        "Keep lyrics playful, hopeful, and cooperative; no usernames, IDs, or direct quotes."
+    ),
+    "city": (
+        "Dreamy city-pop indie, electric piano, warm bassline, muted brass, "
+        "gentle reverb guitar, 94 BPM, twilight riverside glow. "
+        "Chinese lyrics with airy wistful vocals. "
+        "Structure: [Intro][Verse][Chorus][Bridge][Outro]. "
+        "Theme: {theme_hint}. Grounded in {active_days} active days and peak hour {peak_hour:02d}:00. "
+        "Keep lyrics luminous, tender, and echoing; no usernames, IDs, or direct quotes."
+    ),
+}
 SHARED = "一只折纸船"
+
+
+def build_song_prompt(facts, calendar, theme):
+    hours, _ = peak(facts["hours"])
+    return SONG_STYLES[theme].format(
+        theme_hint=SETTINGS[theme][0],
+        active_days=len(facts["daily"]),
+        peak_hour=hours[0],
+        timezone=calendar.label,
+    )
+
+
+def _utf16_len(value):
+    return len(value.encode("utf-16-le")) // 2
+
+
+def _make_question(kind, question, correct, distractors, explanation, shift=0):
+    correct = correct.strip()
+    if not correct or _utf16_len(correct) > 100:
+        return None
+    seen = {correct.casefold()}
+    picked = []
+    for candidate in distractors:
+        option = str(candidate).strip()
+        if not option or _utf16_len(option) > 100:
+            continue
+        folded = option.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        picked.append(option)
+        if len(picked) == 3:
+            break
+    if not picked:
+        return None
+    options = [correct, *picked]
+    pos = shift % len(options)
+    options = options[pos:] + options[:pos]
+    if _utf16_len(question) > 300 or _utf16_len(explanation) > 200:
+        return None
+    return {
+        "kind": kind,
+        "question": question,
+        "options": options,
+        "correct_index": options.index(correct),
+        "explanation": explanation,
+        "subject_user_id": None,
+    }
+
+
+def starter_quiz_questions(facts, calendar, theme, names):
+    """Build deterministic, verified Chinese starter trivia grounded in aggregate facts."""
+    del names  # Keep starter group quizzes anonymous and free of unreviewed labels.
+    questions = []
+    big_group = facts["accounts"] >= 5
+    dates_in_period = list(calendar.dates)
+    date_set = set(dates_in_period)
+    total_days = len(dates_in_period)
+    active_days = len(facts["daily"])
+
+    def add(item):
+        if item is not None:
+            questions.append(item)
+
+    if facts["daily"]:
+        top_dates, peak_count = peak(facts["daily"])
+        if len(top_dates) == 1 and total_days >= 2:
+            top_iso = top_dates[0]
+            top_date = date.fromisoformat(top_iso)
+            distractor_days = []
+            for delta in (7, -7, 30, -30, 14, -14, 1, -1, 60, -60):
+                cand = top_date + timedelta(days=delta)
+                if (
+                    cand in date_set
+                    and cand.isoformat() != top_iso
+                    and facts["daily"].get(cand.isoformat(), 0) < peak_count
+                ):
+                    distractor_days.append(day_label(cand.isoformat()))
+            for cand in (
+                dates_in_period[0],
+                dates_in_period[-1],
+                dates_in_period[total_days // 2],
+                *dates_in_period,
+            ):
+                if cand.isoformat() != top_iso:
+                    distractor_days.append(day_label(cand.isoformat()))
+                if len(distractor_days) >= 12:
+                    break
+            prompt = (
+                f"2026 年按{calendar.label}统计，本群最热闹的一天是哪一天？"
+                if big_group
+                else "这一年里，我们聊得最热烈的一天落在什么时候？"
+            )
+            add(
+                _make_question(
+                    "stats",
+                    prompt,
+                    day_label(top_iso),
+                    distractor_days,
+                    f"按{calendar.label}统计，{day_label(top_iso)}共有 {peak_count:,} 条文字和配文。",
+                    shift=top_date.day,
+                )
+            )
+
+    if facts["hours"]:
+        top_hours, busiest = peak(facts["hours"])
+        if len(top_hours) == 1:
+            top_hour = top_hours[0]
+            distractor_hours = [
+                time_label((top_hour + offset) % 24)
+                for offset in (6, 12, 18, 3, 9, 15, 1)
+            ]
+            prompt = (
+                f"2026 年按{calendar.label}统计，本群在哪个时段最热闹？"
+                if big_group
+                else "把 2026 年的每一天叠在一起，这间小屋在哪个时段灯最亮？"
+            )
+            add(
+                _make_question(
+                    "stats",
+                    prompt,
+                    time_label(top_hour),
+                    distractor_hours,
+                    f"{time_label(top_hour)}累计 {busiest:,} 条消息，是全年最活跃的时段。",
+                    shift=top_hour,
+                )
+            )
+
+    words = facts.get("keywords") or {}
+    if len(words) >= 2:
+        high = max(v["days"] for v in words.values())
+        winners = [k for k, v in words.items() if v["days"] == high]
+        if high > 0 and len(winners) == 1:
+            winner = winners[0]
+            others = [
+                k
+                for k, _ in sorted(
+                    ((k, v["days"]) for k, v in words.items() if k != winner),
+                    key=lambda pair: (-pair[1], pair[0]),
+                )
+            ]
+            add(
+                _make_question(
+                    "lore",
+                    "在本期统计的话题词里，哪一个出现的活跃天数最多？",
+                    winner,
+                    others,
+                    f"按每天每词只计一次统计，「{winner}」在 {high} 天里出现过。",
+                    shift=high,
+                )
+            )
+
+    if big_group:
+        seat_count = len(facts["cohort"]["seats"])
+        max_accounts = facts["accounts"]
+        seat_distractors = [
+            f"{seat_count + delta} 个"
+            for delta in (1, 2, -1, 3, -2, 4, 5, -3)
+            if 0 <= seat_count + delta <= max_accounts and delta != 0
+        ]
+        add(
+            _make_question(
+                "stats",
+                f"在这 {total_days} 个统计日里，有多少个账号做到了天天全勤发言？",
+                f"{seat_count} 个",
+                seat_distractors,
+                f"按{calendar.label}完整日历日计算，共有 {seat_count} 个账号每个覆盖日都发过言。",
+                shift=seat_count + 1,
+            )
+        )
+    else:
+        replies = facts.get("replies", 0)
+        if replies > 0:
+            step = max(1, round(replies * 0.25))
+            reply_distractors = [
+                f"{replies + delta} 条"
+                for delta in (-step, step, 2 * step, -2 * step, 3 * step, 4 * step, 5 * step)
+                if replies + delta >= 0 and delta != 0
+            ]
+            add(
+                _make_question(
+                    "lore",
+                    "这一年里，我们之间一共留下了多少条跨账号的直接回复？",
+                    f"{replies} 条",
+                    reply_distractors,
+                    f"两端都在本年鉴范围内的跨账号直接回复共有 {replies:,} 条。",
+                    shift=replies,
+                )
+            )
+        delays = facts.get("delays") or []
+        delay = delays[0]["calendar_days"] if delays else 0
+        if delay >= 1:
+            max_delay = max(delay, max(total_days - 1, 1))
+            step = max(1, delay // 4)
+            delay_distractors = [
+                f"{delay + delta} 个日历日"
+                for delta in (-step, step, 2 * step, -2 * step, 3 * step, 1, -1, 2, -2, 3, 4)
+                if 0 <= delay + delta <= max_delay and delta != 0
+            ]
+            add(
+                _make_question(
+                    "lore",
+                    "本群最慢的一只「折纸船」（跨账号直接回复），隔了多久才被接住？",
+                    f"{delay} 个日历日",
+                    delay_distractors,
+                    f"最长的一次跨账号等待跨越了 {delay} 个日历日。",
+                    shift=delay,
+                )
+            )
+        pairs = facts.get("pairs") or []
+        if facts["accounts"] >= 3 and pairs:
+            possible_pairs = facts["accounts"] * (facts["accounts"] - 1) // 2
+            pair_count = len(pairs)
+            pair_distractors = [
+                f"{n} 条"
+                for n in range(0, possible_pairs + 1)
+                if n != pair_count
+            ]
+            add(
+                _make_question(
+                    "lore",
+                    "这张小地图上，一共连出了多少条跨账号的回复路线？",
+                    f"{pair_count} 条",
+                    pair_distractors,
+                    f"在 {facts['accounts']} 个账号之间，共有 {pair_count} 对账号至少有过一次直接回复。",
+                    shift=pair_count + 2,
+                )
+            )
+
+    if total_days >= 1:
+        raw_deltas = (
+            -max(1, total_days // 10),
+            -max(2, total_days // 5),
+            -max(3, total_days // 3),
+            max(1, total_days // 10),
+            max(2, total_days // 5),
+            -1,
+            1,
+            -2,
+            2,
+            -3,
+            3,
+            -5,
+            5,
+        )
+        day_distractors = [
+            f"{active_days + delta} 天"
+            for delta in raw_deltas
+            if 0 <= active_days + delta <= total_days and delta != 0
+        ]
+        prompt = (
+            f"在 {total_days} 个统计日里，本群有多少天至少有一条合格发言？"
+            if big_group
+            else "2026 年的统计周期里，我们一共有多少天在这里留下了文字？"
+        )
+        add(
+            _make_question(
+                "stats",
+                prompt,
+                f"{active_days} 天",
+                day_distractors,
+                f"在覆盖的 {total_days} 天中，共有 {active_days} 天留下了符合规则的文字和配文。",
+                shift=active_days + len(theme),
+            )
+        )
+
+    return questions[:6]
 
 
 def section(title, body, expanded=False):
@@ -230,6 +533,7 @@ def group(facts, calendar, theme, names):
         closing,
         scene,
         motifs,
+        song_prompt=build_song_prompt(facts, calendar, theme),
     )
 
 
@@ -327,23 +631,41 @@ def personal(facts, calendar, private, theme):
         if private
         else "明年再见。总有一句话，值得你再推一次门。"
     )
-    return content(title, intro, sections, closing, scene, motifs)
-
-
-def content(title, intro, sections, closing, scene, motifs):
-    prompt = f"横幅插画，{scene}。画中清晰可辨的物件有" + "、".join(
-        m["object"] for m in motifs
+    return content(
+        title,
+        intro,
+        sections,
+        closing,
+        scene,
+        motifs,
+        group_public=None if private else False,
     )
-    prompt += "。温暖细腻，避免文字、商标和可识别的人脸。"
-    return {
+
+
+def content(
+    title, intro, sections, closing, scene, motifs, song_prompt=None, group_public=None
+):
+    scene_core = (
+        f"横幅插画，{scene}。画中清晰可辨的物件有"
+        + "、".join(m["object"] for m in motifs)
+        + "。"
+    )
+    prompt = scene_core + "温暖细腻，避免文字、商标和可识别的人脸。"
+    result = {
         "title": title,
         "intro": intro,
         "sections": sections,
         "closing": closing,
         "image_prompt": prompt,
+        "scene_core": scene_core,
         "motifs": motifs,
         "art_sha256": None,
     }
+    if song_prompt is not None:
+        result["song_prompt"] = song_prompt
+    if group_public is not None:
+        result["group_public"] = bool(group_public)
+    return result
 
 
 def story(facts, calendar, kind, theme, names, edges=()):

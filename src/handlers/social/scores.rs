@@ -19,6 +19,7 @@ static BOARDS: Mutex<VecDeque<Board>> = Mutex::new(VecDeque::new());
 struct Board {
     chat: ChatId,
     status: MessageId,
+    command: &'static str,
     start: Instant,
     questions: Vec<(PollId, u8)>,
     players: HashMap<UserId, Player>,
@@ -103,7 +104,13 @@ impl Board {
     }
 }
 
-pub(super) fn register(chat: ChatId, status: MessageId, poll: PollId, correct: u8) {
+pub(crate) fn register(
+    chat: ChatId,
+    status: MessageId,
+    poll: PollId,
+    correct: u8,
+    command: &'static str,
+) {
     let mut boards = BOARDS.lock();
     boards.retain(|b| b.start.elapsed() < TTL);
     if let Some(board) = boards
@@ -127,6 +134,7 @@ pub(super) fn register(chat: ChatId, status: MessageId, poll: PollId, correct: u
     boards.push_back(Board {
         chat,
         status,
+        command,
         start: Instant::now(),
         questions: vec![(poll, correct)],
         players: HashMap::new(),
@@ -134,7 +142,7 @@ pub(super) fn register(chat: ChatId, status: MessageId, poll: PollId, correct: u
     });
 }
 
-pub(super) fn has_all(chat: ChatId, status: MessageId, count: usize) -> bool {
+pub(crate) fn has_all(chat: ChatId, status: MessageId, count: usize) -> bool {
     BOARDS.lock().iter().any(|board| {
         board.chat == chat
             && board.status == status
@@ -143,7 +151,7 @@ pub(super) fn has_all(chat: ChatId, status: MessageId, count: usize) -> bool {
     })
 }
 
-pub(super) fn discard(chat: ChatId, status: MessageId) {
+pub(crate) fn discard(chat: ChatId, status: MessageId) {
     BOARDS
         .lock()
         .retain(|board| board.chat != chat || board.status != status);
@@ -162,13 +170,11 @@ pub(crate) async fn show(bot: Bot, query: CallbackQuery) -> anyhow::Result<()> {
     let scores = query.message.as_ref().and_then(|msg| {
         let chat = msg.chat().id;
         let user_id = i64::try_from(query.from.id.0).ok()?;
-        if !command_access_allowed(user_id, chat.0, "quiz") {
-            return None;
-        }
         BOARDS
             .lock()
             .iter()
             .find(|b| b.chat == chat && b.status == msg.id() && b.start.elapsed() < TTL)
+            .filter(|b| command_access_allowed(user_id, chat.0, b.command))
             .map(Board::standings)
     });
     let _ = tokio::time::timeout(
@@ -189,6 +195,7 @@ mod tests {
         let mut board = Board {
             chat: ChatId(-1),
             status: MessageId(1),
+            command: "quiz",
             start: Instant::now(),
             questions: vec![("one".into(), 1), ("two".into(), 0)],
             players: HashMap::new(),

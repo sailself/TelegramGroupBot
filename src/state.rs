@@ -367,6 +367,17 @@ impl<T> PendingEntryGuard<'_, T> {
             .remove(self.key)
             .map(PendingEntry::cancel_timeout)
     }
+
+    /// Replace an existing request while cancelling and detaching any armed timeout.
+    /// Does not insert if the key is absent.
+    pub fn replace_without_timeout(&mut self, replacement: T) -> Option<T> {
+        let slot = self.entries.get_mut(self.key)?;
+        slot.generation = NEXT_PENDING_GENERATION.fetch_add(1, Ordering::Relaxed);
+        if let Some(timeout) = slot.timeout.take() {
+            timeout.abort();
+        }
+        Some(std::mem::replace(&mut slot.request, replacement))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -389,6 +400,7 @@ struct MediaGroupState {
 pub struct AppState {
     pub(crate) recaps: Arc<crate::recaps::RecapStore>,
     pub(crate) recap_requests: PendingRequests<crate::handlers::recap::Pending>,
+    pub(crate) recap_capsules: crate::handlers::recap::capsule::CapsuleSessions,
     pub(crate) picker_menus: PendingRequests<crate::handlers::picker::SharedMenu>,
     pub(crate) answer_drafts: crate::handlers::answer_draft::DraftRegistry,
     pub(crate) pending_social_catchups: PendingRequests<crate::handlers::social::PendingCatchup>,
@@ -424,6 +436,7 @@ impl AppState {
                 CONFIG.db.recap_dir.clone().into(),
             )),
             recap_requests: PendingRequests::new(),
+            recap_capsules: crate::handlers::recap::capsule::CapsuleSessions::default(),
             db,
             bot_user_id,
             bot_username_lower,

@@ -17,11 +17,13 @@ python -B scripts/recap_2026/recap.py demo --group-id=-123 --user-id 456 --editi
 python -B scripts/recap_2026/recap.py demo --user-id 456 --dm-opt-in --edition dm1 --output data/recaps/2026
 ~~~
 
-The first command creates a group story and a private group portrait. Add
-**--dm-opt-in** for a fictional DM story in the same edition. The second command
-creates only a fictional DM story. Use **--art path/to/approved.png** for a shared
-illustration, or **--generate-personal** to supply an image brief for the personal
-reports. Without either option the demo is text-only.
+The first command creates a group story and a group-personal portrait (with
+`"group_public": true` on the fictional demo portrait). Add **--dm-opt-in** for a
+fictional DM story in the same edition. The second command creates only a
+fictional DM story. Use **--art path/to/approved.png** for a shared illustration,
+or **--generate-personal** to supply an image brief for the personal reports.
+Without either option the demo is text-only. Demo editions also populate
+`scene_core`, `song_prompt` (for groups), and starter `quiz_questions`.
 
 ## Profile one consistent snapshot
 
@@ -114,6 +116,25 @@ Attach a reviewed PNG using the draft's **art** field, for example **"cover.png"
 relative to the review directory. Limit images to 10,000,000 bytes, 4096 pixels
 on each side and a 20:1 aspect ratio. Check each clue at phone width.
 
+Phase 2 edition fields:
+
+- **scene_core**: concise scene description reused by the Style Switcher presets.
+- **song_prompt**: group-only music prompt enabling the Group OST button when
+  `GEMINI_MUSIC_MODEL` and Gemini API access are enabled. Rejected outside
+  `group` reports.
+- **group_public**: explicit boolean approval gate for `user_group` portraits
+  displayed publicly in groups. `profile` defaults this to `false`; set it to
+  `true` only after human review authorizes in-group delivery. Legacy or absent
+  values fail closed (unavailable in groups). Always rejected as `true` on
+  `user_private` reports.
+- **quiz_questions**: optional group trivia table (`2–4` unique options, UTF-16
+  validated, max 64 questions/group) powering `/guess2026`.
+
+`editor.py` protects **cutoff**, **art_sha256**, and **group_public** from writer
+mutation, rejects **song_prompt** outside `group`, and preserves **scene_core**,
+**song_prompt**, **group_public**, and **quiz_questions** even if a Phase-1-only
+writer omits them.
+
 Add evidence references for edited claims and identify each exact quotation.
 
 ~~~json
@@ -143,8 +164,9 @@ the SQLite database and artwork, then atomically replaces **current.json** with
 the edition ID and database SHA-256. Use a new ID for each edition. Keep earlier
 editions for rollback. The live bot loads the pointer at startup or on reload.
 
-The edition contains the format-1 manifest, scoped reports and calendar coverage.
-The evidence, raw messages, review notes and approval files stay local.
+The edition contains the format-1 manifest, scoped reports, calendar coverage,
+and optional `quiz_questions` table. The evidence, raw messages, review notes
+and approval files stay local.
 
 ## Run the normal bot
 
@@ -156,24 +178,67 @@ The active version stays available on a bad reload. To roll back, restore the
 previous pointer and reload. Keep `runtime.sqlite` and its withdrawal records
 in place. Every edition ID is permanently bound to a single checksum.
 
-- Use `/recap`, `/group2026` or `/my2026` in the source chat. The menu is bound to
-  the requester for five minutes. Group portraits go to the requester privately.
-  A first-time reader may need to open the private start link. If Telegram
-  cannot verify membership, the bot withholds the portrait. Test membership
-  lookups before launch.
-- Access checks apply to `recap` as well as the selected command. Use
-  `ACCESS_CONTROLLED_COMMANDS` to restrict them when appropriate.
+- Use `/recap`, `/group2026`, `/my2026`, or `/guess2026` in the source chat.
+  - `/group2026` delivers the group yearbook in-group with collapsed hidden-object
+    clues and (when configured) the Style Switcher and Group OST buttons.
+  - `/my2026` in a group replies directly in the group **only** when the report
+    has `"group_public": true`; sections render collapsed and the plain-text
+    fallback stays compact (omitting folded bodies). Legacy Phase 1 portraits
+    without `group_public: true` fail closed.
+  - `/my2026` in a DM remains strictly private with `protect_content(true)`.
+  - `/guess2026 [1-5] [--ranked]` launches native Telegram quiz polls from the
+    group's `quiz_questions` table (skipping withdrawn members and stopping on
+    group suspension or reload, including during `RetryAfter` delays).
+- **Style Switcher (`🎨 换一种画风`)**: four presets (`watercolor`, `ukiyoe`,
+  `ghibli`, `pixel`) rendered from `scene_core` (fallback `image_prompt`), cached
+  per `(bot_id, edition_id, scope, style)` in `runtime.sqlite`. Ownership and
+  `group_public` are rechecked on every callback.
+- **Group OST (`🎵 生成/播放本群 2026 片尾曲`)**: requires Gemini API access,
+  non-empty `GEMINI_MUSIC_MODEL`, and group `song_prompt`. Generates audio with
+  Lyria (180s timeout), delivers lyrics inside collapsed Telegram blocks (never
+  Telegraph), and caches in `cached_ost` (purged on group withdrawal).
+- **Encrypted Time Capsule (DM-only)**: entered via DM `/recap` →
+  `💌 2026 时光胶囊` or the group deep-link button (`?start=capsule_2026`).
+  Two modes:
+  - Standard server-key mode (`RECAP_CAPSULE_KEY`, 32-byte hex or base64 master
+    key, per-user SHA-256 subkey + ChaCha20-Poly1305).
+  - Passphrase mode (`口令加密模式（不保存口令）`, Argon2id + ChaCha20-Poly1305):
+    passphrases are processed transiently in memory and never stored or logged.
+  - Active DM sessions are intercepted before command dispatch with a
+    timeout-detached `Processing` state so concurrent messages cannot leak into
+    `bot.db` or auto-`/q`. Prompts must succeed before arming or advancing input
+    sessions. Create, replace, delete, and unlock-failure updates are all
+    revision-bound. Persistent unlock lockout triggers after 3 consecutive wrong
+    passphrases (15m, escalating to 60m at 6+).
+- Access checks apply to `recap` as well as the selected command (and `guess2026`
+  for quizzes). Use `ACCESS_CONTROLLED_COMMANDS` to restrict them when
+  appropriate.
 - `/my2026 withdraw` describes how to withdraw that portrait. A confirmed
-  withdrawal blocks future opens across editions. To suspend a group and its
-  portraits, the owner can DM `/recap_reload withdraw <negative-chat-id>`.
-  These actions persist. This release has no in-chat undo. Neither action
-  deletes previously delivered messages. To remove a contribution from
-  shared content, suspend the group and rebuild excluding the contributor.
-- Only an approved personal art prompt without a prebuilt cover can invoke
-  the configured image provider and a bounded verification request. The
-  in-process budget allows ten generations per hour with a 60-second user
-  cooldown. Cache entries include the bot identity and edition. Use a fixture
-  with prebuilt art or an empty prompt for tests without model calls.
+  withdrawal blocks future opens across editions (and excludes the user's quiz
+  questions). To suspend a group and its portraits, OST, and quizzes, the owner
+  can DM `/recap_reload withdraw <negative-chat-id>`. To resume a suspended group
+  after publishing a **new** reviewed edition, load it with `/recap_reload` and
+  DM `/recap_reload resume <negative-chat-id> <new-edition-id>`. Personal
+  withdrawals remain in effect across resumes. Neither action deletes previously
+  delivered messages.
+- Only an approved personal art prompt without a prebuilt cover (or an explicit
+  Style Switcher click) can invoke the configured image provider and a bounded
+  verification request. The in-process budget allows ten generations per hour
+  with a 60-second user cooldown. Cache entries include the bot identity,
+  edition, and style. Use a fixture with prebuilt art or an empty prompt for
+  tests without model calls.
+
+### Runtime database v4, backups, and recovery
+
+- `runtime.sqlite` uses `PRAGMA user_version = 4` with `PRAGMA secure_delete = ON`
+  and automatically upgrades v1/v2/v3 databases inside a transaction while
+  preserving editions, withdrawals, suspensions, cached media (defaulting older
+  rows to `style = 'default'`), cached OSTs, and capsules. Older binaries cannot
+  open a v4 database; keep a pre-upgrade backup before rolling back binaries.
+- Back up both `data/recaps/runtime.sqlite` and `RECAP_CAPSULE_KEY` separately.
+  Losing or rotating `RECAP_CAPSULE_KEY` permanently prevents decrypting
+  existing standard-mode capsules. Time capsules do not depend on an active
+  edition and survive edition upgrades and rollbacks.
 
 ## Owner-only preview with a dedicated test bot
 

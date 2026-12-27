@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import struct
 import unittest
@@ -20,9 +21,12 @@ from recap import (
     publish,
     read,
     save_review,
+    utf16_len,
     validate,
+    validate_quiz_questions,
     write,
 )
+from stories import SONG_STYLES, starter_quiz_questions
 
 
 def pixel():
@@ -472,4 +476,205 @@ class PipelineTests(unittest.TestCase):
             db.execute("SELECT scope_kind,chat_id,user_id FROM reports").fetchall(),
             [("group", -1, 0), ("user_group", -1, 10)],
         )
+        group_content = json.loads(
+            db.execute(
+                "SELECT content_json FROM reports WHERE scope_kind='group'"
+            ).fetchone()[0]
+        )
+        self.assertIn("scene_core", group_content)
+        self.assertIn("song_prompt", group_content)
+        quizzes = db.execute(
+            "SELECT chat_id,question_index,kind,question,options_json,correct_index,explanation,subject_user_id "
+            "FROM quiz_questions ORDER BY question_index"
+        ).fetchall()
+        self.assertEqual(len(quizzes), 3)
+        self.assertEqual([row[1] for row in quizzes], [0, 1, 2])
+        self.assertTrue(all(row[0] == -1 and row[7] is None for row in quizzes))
         db.close()
+
+    def test_optional_scene_core_and_song_prompt_validation(self):
+        base = {
+            "title": "标题",
+            "intro": "开场",
+            "sections": [],
+            "closing": "收尾",
+            "cutoff": "2026",
+            "image_prompt": "插画",
+            "motifs": [],
+            "art_sha256": None,
+        }
+        # Omitted fields remain valid for backward compatibility.
+        validate(dict(base))
+        validate({**base, "scene_core": None, "song_prompt": None})
+        validate({**base, "scene_core": "横幅插画", "song_prompt": SONG_STYLES["city"]})
+        with self.assertRaises(ValueError):
+            validate({**base, "scene_core": "a" * 4097})
+        with self.assertRaises(ValueError):
+            validate({**base, "song_prompt": "bad\x00prompt"})
+
+    def test_validate_quiz_questions_enforces_limits_and_uniqueness(self):
+        valid_item = {
+            "kind": "stats",
+            "question": "哪一天最热闹？",
+            "options": ["1月1日", "2月2日"],
+            "correct_index": 0,
+            "explanation": "1月1日消息最多。",
+            "subject_user_id": None,
+        }
+        validate_quiz_questions([valid_item])
+        validate_quiz_questions([{**valid_item, "subject_user_id": 42}])
+        self.assertEqual(utf16_len("🙂"), 2)
+        invalid_cases = [
+            {**valid_item, "options": ["🙂" * 51, "乙"]},
+            {**valid_item, "options": ["Yes ", "yes"]},
+            {**valid_item, "options": ["Only one"]},
+            {**valid_item, "options": ["A", "B", "C", "D", "E"]},
+            {**valid_item, "correct_index": 2},
+            {**valid_item, "correct_index": True},
+            {**valid_item, "question": "🙂" * 151},
+            {**valid_item, "explanation": "🙂" * 101},
+            {**valid_item, "subject_user_id": 0},
+            {**valid_item, "subject_user_id": -5},
+            {**valid_item, "subject_user_id": True},
+            {**valid_item, "extra": "nope"},
+        ]
+        for bad in invalid_cases:
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                validate_quiz_questions([bad])
+
+    def test_starter_quiz_questions_big_and_small_groups(self):
+        cal = Calendar(ZoneInfo("UTC"), date(2026, 2, 10))
+        # Big group (>= 5 accounts) with unique peak day, peak hour, keyword winner, and full-attendance seat.
+        big_msgs = []
+        mid = 1
+        for day in cal.dates:
+            for user in (10, 11, 12, 13, 14):
+                text = "喝茶" if day.day % 2 == 0 else "散步"
+                if day == date(2026, 1, 15) and user == 10:
+                    text = "咖啡"
+                hour = 22 if day.day % 3 else 10
+                big_msgs.append(
+                    Message(
+                        mid,
+                        user,
+                        datetime(day.year, day.month, day.day, hour, 0, tzinfo=timezone.utc),
+                        text,
+                        None,
+                    )
+                )
+                mid += 1
+        for extra in range(5):
+            big_msgs.append(
+                Message(
+                    mid,
+                    10,
+                    datetime(2026, 1, 20, 22, extra, tzinfo=timezone.utc),
+                    "喝茶",
+                    None,
+                )
+            )
+            mid += 1
+        big_edges, big_missing = reply_edges(big_msgs)
+        big_facts = metrics(big_msgs, big_edges, big_missing, cal, ["喝茶", "咖啡"])
+        big_quizzes = starter_quiz_questions(big_facts, cal, "tea", {10: "Alice"})
+        validate_quiz_questions(big_quizzes)
+        self.assertGreaterEqual(len(big_quizzes), 4)
+        self.assertNotIn("Alice", str(big_quizzes))
+
+        # Small group (< 5 accounts) with replies and multi-day delay.
+        small_msgs = [
+            Message(1, 10, datetime(2026, 1, 2, 20, 0, tzinfo=timezone.utc), "早", None),
+            Message(2, 11, datetime(2026, 1, 12, 20, 5, tzinfo=timezone.utc), "晚", 1),
+            Message(3, 12, datetime(2026, 1, 15, 20, 10, tzinfo=timezone.utc), "来啦", 2),
+            Message(4, 10, datetime(2026, 1, 15, 20, 12, tzinfo=timezone.utc), "嗯", 3),
+            Message(5, 11, datetime(2026, 1, 15, 20, 14, tzinfo=timezone.utc), "好", 4),
+            Message(6, 12, datetime(2026, 1, 16, 11, 0, tzinfo=timezone.utc), "再见", 5),
+        ]
+        small_edges, small_missing = reply_edges(small_msgs)
+        small_facts = metrics(small_msgs, small_edges, small_missing, cal, [])
+        small_quizzes = starter_quiz_questions(small_facts, cal, "coop", {10: "Bob"})
+        validate_quiz_questions(small_quizzes)
+        self.assertGreaterEqual(len(small_quizzes), 4)
+        self.assertNotIn("Bob", str(small_quizzes))
+        self.assertTrue(all(q["subject_user_id"] is None for q in small_quizzes))
+
+    def test_publish_populates_quiz_questions_and_blocks_personal_quizzes(self):
+        profile(self.args)
+        index = read(self.args.review / "index.json")
+        group_draft = read(self.args.review / "0001.json")
+        self.assertIn("scene_core", group_draft["content"])
+        self.assertIn("song_prompt", group_draft["content"])
+        self.assertTrue(group_draft["quiz_questions"])
+        personal_draft = read(self.args.review / "0002.json")
+        self.assertIn("scene_core", personal_draft["content"])
+        self.assertNotIn("song_prompt", personal_draft["content"])
+        self.assertNotIn("quiz_questions", personal_draft)
+
+        # Reject quizzes attached to a personal report.
+        personal_draft["quiz_questions"] = [group_draft["quiz_questions"][0]]
+        write(self.args.review / "0002.json", personal_draft)
+        self.args.only = ["0002"]
+        with self.assertRaises(ValueError):
+            approvals(self.args)
+        del personal_draft["quiz_questions"]
+        write(self.args.review / "0002.json", personal_draft)
+
+        self.args.only = None
+        approvals(self.args)
+        publish(self.args)
+        db = sqlite3.connect(self.args.output / "demo1.sqlite")
+        rows = db.execute(
+            "SELECT chat_id,question_index FROM quiz_questions ORDER BY chat_id,question_index"
+        ).fetchall()
+        group_chats = {row["scope"][1] for row in index if row["scope"][0] == "group"}
+        self.assertTrue(rows)
+        self.assertTrue({chat for chat, _ in rows} <= group_chats)
+        ug_json = db.execute(
+            "SELECT content_json FROM reports WHERE scope_kind='user_group' LIMIT 1"
+        ).fetchone()[0]
+        self.assertIs(json.loads(ug_json)["group_public"], False)
+        db.close()
+
+    def test_group_public_validation_and_demo_flag(self):
+        from recap import demo, validate
+
+        base = {
+            "title": "T",
+            "intro": "I",
+            "sections": [],
+            "closing": "",
+            "cutoff": "Dec 24",
+            "image_prompt": "",
+            "motifs": [],
+            "art_sha256": None,
+            "group_public": "yes",
+        }
+        with self.assertRaises(ValueError):
+            validate(base)
+        base["group_public"] = True
+        validate(base)
+
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            demo(
+                SimpleNamespace(
+                    edition="demo_pub",
+                    output=output,
+                    group_id=-42,
+                    user_id=7,
+                    art=None,
+                    generate_personal=False,
+                    dm_opt_in=True,
+                )
+            )
+            db = sqlite3.connect(output / "demo_pub.sqlite")
+            rows = dict(
+                (scope, json.loads(raw))
+                for scope, raw in db.execute(
+                    "SELECT scope_kind, content_json FROM reports"
+                ).fetchall()
+            )
+            self.assertIs(rows["user_group"]["group_public"], True)
+            self.assertNotIn("group_public", rows["group"])
+            self.assertNotIn("group_public", rows["user_private"])
+            db.close()

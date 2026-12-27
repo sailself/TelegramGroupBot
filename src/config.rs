@@ -133,6 +133,7 @@ pub struct AccessConfig {
 #[derive(Debug, Clone)]
 pub struct DbConfig {
     pub recap_dir: String,
+    pub recap_capsule_key: String,
     pub url: String,
     pub max_connections: u32,
     pub queue_capacity: usize,
@@ -725,6 +726,7 @@ fn load_access() -> AccessConfig {
 fn load_db() -> DbConfig {
     DbConfig {
         recap_dir: env_string("RECAP_DIR", "data/recaps"),
+        recap_capsule_key: env_string("RECAP_CAPSULE_KEY", ""),
         url: env_string("DATABASE_URL", "sqlite://bot.db"),
         max_connections: env_parsed("DB_MAX_CONNECTIONS", 5_u32).max(1),
         queue_capacity: env_parsed("DB_QUEUE_CAPACITY", 2048_usize).max(1),
@@ -1128,6 +1130,7 @@ impl Config {
             self.telegraph.access_token.as_str(),
             self.cwd_pw.api_key.as_str(),
             self.telegram.bot_token.as_str(),
+            self.db.recap_capsule_key.as_str(),
         ]
         .into_iter()
         .map(str::trim)
@@ -1753,8 +1756,15 @@ mod tests {
         config.img2.api_key = "img2-secret".to_string();
         config.vid2.api_key = "vid2-secret".to_string();
         config.telegram.bot_token = "bot-secret".to_string();
+        config.db.recap_capsule_key = "capsule-secret".to_string();
         let secrets = config.secret_values();
-        for expected in ["ollama-secret", "img2-secret", "vid2-secret", "bot-secret"] {
+        for expected in [
+            "ollama-secret",
+            "img2-secret",
+            "vid2-secret",
+            "bot-secret",
+            "capsule-secret",
+        ] {
             assert!(secrets.contains(&expected), "missing {expected}");
         }
     }

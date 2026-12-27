@@ -26,7 +26,7 @@ from archive import (
     reply_edges,
     require,
 )
-from stories import SETTINGS, story
+from stories import SETTINGS, starter_quiz_questions, story
 
 LIMIT = 10_000_000
 
@@ -84,9 +84,65 @@ def plain(value, limit, optional=False):
     return value
 
 
+def utf16_len(value: str) -> int:
+    require(isinstance(value, str), "expected string")
+    return len(value.encode("utf-16-le")) // 2
+
+
+def validate_quiz_questions(questions):
+    require(
+        isinstance(questions, list) and len(questions) <= 64,
+        "invalid quiz questions list",
+    )
+    expected_keys = {
+        "kind",
+        "question",
+        "options",
+        "correct_index",
+        "explanation",
+        "subject_user_id",
+    }
+    for item in questions:
+        require(
+            isinstance(item, dict) and set(item) == expected_keys,
+            "invalid quiz question",
+        )
+        plain(item["kind"], 32)
+        question = plain(item["question"], 300)
+        require(utf16_len(question) <= 300, "quiz question exceeds UTF-16 limit")
+        options = item["options"]
+        require(
+            isinstance(options, list) and 2 <= len(options) <= 4,
+            "invalid quiz option count",
+        )
+        seen = set()
+        for option in options:
+            text = plain(option, 100)
+            require(utf16_len(text) <= 100, "quiz option exceeds UTF-16 limit")
+            folded = text.strip().casefold()
+            require(folded not in seen, "duplicate quiz option")
+            seen.add(folded)
+        correct_index = item["correct_index"]
+        require(
+            type(correct_index) is int and 0 <= correct_index < len(options),
+            "invalid quiz correct_index",
+        )
+        explanation = plain(item["explanation"], 200)
+        require(
+            utf16_len(explanation) <= 200,
+            "quiz explanation exceeds UTF-16 limit",
+        )
+        subject = item["subject_user_id"]
+        require(
+            subject is None or (type(subject) is int and 0 < subject < 2**63),
+            "invalid quiz subject_user_id",
+        )
+    return questions
+
+
 def validate(content):
     require(
-        set(content) - {"highlight"}
+        set(content) - {"highlight", "scene_core", "song_prompt", "group_public"}
         == {
             "title",
             "intro",
@@ -99,6 +155,8 @@ def validate(content):
         },
         "unexpected report field",
     )
+    if "group_public" in content:
+        require(type(content["group_public"]) is bool, "invalid group_public flag")
     plain(content["title"], 180)
     plain(content["intro"], 4096)
     if "highlight" in content:
@@ -109,6 +167,9 @@ def validate(content):
     plain(content["closing"], 4096, True)
     plain(content["cutoff"], 256)
     plain(content["image_prompt"], 8192, True)
+    for field in ("scene_core", "song_prompt"):
+        if field in content and content[field] is not None:
+            plain(content[field], 4096, True)
     for key, limit in (("sections", 24), ("motifs", 12)):
         require(
             isinstance(content[key], list) and len(content[key]) <= limit,
@@ -218,6 +279,12 @@ def save_review(
     facts["messages"] = messages
     content = story(facts, calendar, key[0], theme, names, edges)
     validate(content)
+    quiz_questions = (
+        starter_quiz_questions(facts, calendar, theme, names)
+        if key[0] == "group"
+        else []
+    )
+    validate_quiz_questions(quiz_questions)
     del facts["messages"]
     chunks = evidence_chunks(folder / name, messages, edges)
     metadata = {
@@ -239,6 +306,8 @@ def save_review(
         "evidence": ["calendar", "activity", "replies", "cohort", "audit", "keywords"],
         "reviewer_notes": "",
     }
+    if key[0] == "group":
+        draft["quiz_questions"] = quiz_questions
     write(folder / f"{name}.json", draft)
     return metadata
 
@@ -426,7 +495,7 @@ def artwork(path):
     return blob
 
 
-def reviewed(folder, name, record):
+def _reviewed_with_quizzes(folder, name, record):
     key = scope(*record["scope"])
     require(
         record["metric_version"] == RULES and record["audience"] == key[0],
@@ -443,6 +512,15 @@ def reviewed(folder, name, record):
     content = draft["content"]
     require(content["art_sha256"] is None, "set art using the draft art field")
     validate(content)
+    if key[0] == "user_private":
+        require(
+            content.get("group_public") is not True,
+            "private DM report cannot be marked group_public",
+        )
+    quiz_questions = draft.get("quiz_questions", [])
+    if key[0] != "group":
+        require(quiz_questions == [], "personal reports cannot include quiz questions")
+    validate_quiz_questions(quiz_questions)
     quoted = {q["id"]: q for q in draft["quotes"]}
     if "highlight" in content:
         require(
@@ -560,7 +638,11 @@ def reviewed(folder, name, record):
         content["art_sha256"] = digest(art)
     require(draft["evidence"], "missing evidence")
     validate(content)
-    return key, content, art, digest(encode([record, draft]).encode())
+    return key, content, art, digest(encode([record, draft]).encode()), quiz_questions
+
+
+def reviewed(folder, name, record):
+    return _reviewed_with_quizzes(folder, name, record)[:4]
 
 
 def approvals(args):
@@ -579,15 +661,20 @@ def publish(args):
     index = read(folder / "index.json")
     reports = []
     coverage = []
+    quiz_questions = {}
     for name, signature in read(folder / "approved.json").items():
         require(
             re.fullmatch(r"\d{4,}", name) and 0 < int(name) <= len(index),
             "invalid draft number",
         )
         record = index[int(name) - 1]
-        key, content, art, actual = reviewed(folder, name, record)
+        key, content, art, actual, quizzes = _reviewed_with_quizzes(
+            folder, name, record
+        )
         require(actual == signature, "draft or art changed after approval")
         reports.append((key, content, art))
+        if quizzes:
+            quiz_questions[key[1]] = quizzes
         coverage.append(
             (
                 *key,
@@ -597,10 +684,10 @@ def publish(args):
                 record["metric_version"],
             )
         )
-    install(args, reports, coverage)
+    install(args, reports, coverage, quiz_questions)
 
 
-def install(args, reports, coverage=None):
+def install(args, reports, coverage=None, quiz_questions=None):
     edition = args.edition
     require(
         re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", edition), "invalid edition ID"
@@ -630,9 +717,29 @@ def install(args, reports, coverage=None):
                 "CREATE TABLE reports(scope_kind TEXT,chat_id INTEGER,user_id INTEGER,"
                 "content_json TEXT,PRIMARY KEY(scope_kind,chat_id,user_id))"
             )
+            db.execute(
+                "CREATE TABLE quiz_questions("
+                "chat_id INTEGER NOT NULL,"
+                "question_index INTEGER NOT NULL,"
+                "kind TEXT NOT NULL,"
+                "question TEXT NOT NULL,"
+                "options_json TEXT NOT NULL,"
+                "correct_index INTEGER NOT NULL,"
+                "explanation TEXT NOT NULL,"
+                "subject_user_id INTEGER,"
+                "PRIMARY KEY(chat_id, question_index))"
+            )
+            group_chats = set()
             for key, content, art in reports:
                 scope(*key)
                 validate(content)
+                if key[0] == "user_private":
+                    require(
+                        content.get("group_public") is not True,
+                        "private DM report cannot be marked group_public",
+                    )
+                if key[0] == "group":
+                    group_chats.add(key[1])
                 db.execute(
                     "INSERT INTO reports VALUES(?,?,?,?)", (*key, encode(content))
                 )
@@ -643,6 +750,26 @@ def install(args, reports, coverage=None):
                         digest(asset.read_bytes()) == content["art_sha256"],
                         "art write failed",
                     )
+            if quiz_questions:
+                for chat_id, items in quiz_questions.items():
+                    identifier(chat_id)
+                    require(chat_id < 0, "quiz chat_id must be a group")
+                    require(chat_id in group_chats, "quiz chat missing from edition")
+                    validate_quiz_questions(items)
+                    for index, item in enumerate(items):
+                        db.execute(
+                            "INSERT INTO quiz_questions VALUES(?,?,?,?,?,?,?,?)",
+                            (
+                                chat_id,
+                                index,
+                                item["kind"],
+                                item["question"],
+                                encode(item["options"]),
+                                item["correct_index"],
+                                item["explanation"],
+                                item["subject_user_id"],
+                            ),
+                        )
             require(
                 db.execute("PRAGMA integrity_check").fetchone() == ("ok",),
                 "integrity error",
@@ -660,6 +787,7 @@ def demo(args):
     chat, user = args.group_id, args.user_id
     arts = artwork(args.art) if args.art else None
     reports = []
+    quiz_questions = {}
     keys = []
     if chat is not None:
         keys.extend([scope("group", chat, 0), scope("user_group", chat, user)])
@@ -715,6 +843,11 @@ def demo(args):
         motifs = (
             [{"object": "小纸船", "meaning": "载着一月的问号。"}] if generate else []
         )
+        scene_core = "横幅插画，窗边灯光，河面上的小纸船，一个人走过夏天的桥。" + (
+            "画中清晰可辨的物件有" + "、".join(m["object"] for m in motifs) + "。"
+            if motifs
+            else ""
+        )
         content = {
             "title": title,
             "intro": intro,
@@ -722,11 +855,49 @@ def demo(args):
             "closing": "明年见。留一盏灯，等你回来。",
             "cutoff": "2026 · 虚构示例",
             "image_prompt": prompt if generate else "",
+            "scene_core": scene_core,
             "motifs": motifs,
             "art_sha256": digest(art) if art else None,
         }
+        if kind == "user_group":
+            content["group_public"] = True
+        if group:
+            content["song_prompt"] = (
+                "Dreamy city-pop indie, electric piano, warm bassline, muted brass, "
+                "gentle reverb guitar, 94 BPM, twilight riverside glow. "
+                "Chinese lyrics with airy wistful vocals. "
+                "Structure: [Intro][Verse][Chorus][Bridge][Outro]. "
+                "Theme: 《一月寄出的船，七月靠岸》. Grounded in fictional 2026 demo data. "
+                "No usernames, IDs, or direct quotes."
+            )
+            quiz_questions[chat] = [
+                {
+                    "kind": "lore",
+                    "question": "在这则虚构示例里，纸船是在哪个月份寄出的？",
+                    "options": ["一月", "三月", "七月", "十月"],
+                    "correct_index": 0,
+                    "explanation": "故事开头写到，一月的第一场雪里有人问纸船能漂多远。",
+                    "subject_user_id": None,
+                },
+                {
+                    "kind": "lore",
+                    "question": "纸船最终在哪个月份靠岸并收到回信？",
+                    "options": ["五月", "六月", "七月", "九月"],
+                    "correct_index": 2,
+                    "explanation": "七月，河对岸传来一句「到这儿了」。",
+                    "subject_user_id": None,
+                },
+                {
+                    "kind": "stats",
+                    "question": "这封信在河面上大约走了多久？",
+                    "options": ["一个月", "三个月", "半年", "一整年"],
+                    "correct_index": 2,
+                    "explanation": "从一月到七月，这封信在河面上走了整整半年。",
+                    "subject_user_id": None,
+                },
+            ]
         reports.append((key, content, art))
-    install(args, reports)
+    install(args, reports, quiz_questions=quiz_questions)
 
 
 def main():

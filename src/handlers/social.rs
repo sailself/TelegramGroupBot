@@ -5,7 +5,7 @@ mod quiz;
 pub(crate) mod scores;
 mod vote;
 
-pub(crate) use catchup::{catchup_callback, catchup_handler, private_id, PendingCatchup};
+pub(crate) use catchup::{catchup_callback, catchup_handler, PendingCatchup};
 pub(crate) use quiz::quiz_handler;
 pub(crate) use vote::{digest_vote, vote_callback, vote_handler, PendingSocialVote};
 
@@ -32,7 +32,7 @@ use crate::state::AppState;
 use crate::utils::telegram::{message_text_or_caption, retry_after_only};
 use crate::utils::text::truncate_to_chars;
 
-const API_TIMEOUT: Duration = Duration::from_secs(12);
+pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(12);
 const MODEL_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_INSTRUCTIONS: usize = 1_000;
 
@@ -84,14 +84,14 @@ fn topic(message: &Message) -> Option<ThreadId> {
 }
 
 #[derive(Clone, Copy)]
-struct PollTarget {
-    chat: ChatId,
-    thread: Option<ThreadId>,
-    command: MessageId,
+pub(crate) struct PollTarget {
+    pub(crate) chat: ChatId,
+    pub(crate) thread: Option<ThreadId>,
+    pub(crate) command: MessageId,
 }
 
 impl PollTarget {
-    fn from_message(message: &Message) -> Self {
+    pub(crate) fn from_message(message: &Message) -> Self {
         Self {
             chat: message.chat.id,
             thread: topic(message),
@@ -99,7 +99,7 @@ impl PollTarget {
         }
     }
 
-    fn request(
+    pub(crate) fn request(
         self,
         bot: &Bot,
         question: String,
@@ -116,7 +116,7 @@ impl PollTarget {
     }
 }
 
-async fn send_poll_confirmed(request: MultipartRequest<SendPoll>) -> Option<Message> {
+pub(crate) async fn send_poll_confirmed(request: MultipartRequest<SendPoll>) -> Option<Message> {
     match timeout(
         API_TIMEOUT,
         retry_after_only("send social poll", || request.clone()),
@@ -142,7 +142,7 @@ async fn send_poll_confirmed(request: MultipartRequest<SendPoll>) -> Option<Mess
     }
 }
 
-async fn poll_permission(bot: &Bot, chat: &Chat, owner: UserId) -> Result<bool> {
+pub(crate) async fn poll_permission(bot: &Bot, chat: &Chat, owner: UserId) -> Result<bool> {
     if chat.is_private() {
         return Ok(true);
     }
@@ -180,7 +180,7 @@ async fn poll_permission(bot: &Bot, chat: &Chat, owner: UserId) -> Result<bool> 
     }
 }
 
-async fn can_start_poll(bot: &Bot, message: &Message, owner: UserId) -> Result<bool> {
+pub(crate) async fn can_start_poll(bot: &Bot, message: &Message, owner: UserId) -> Result<bool> {
     let text = match poll_permission(bot, &message.chat, owner).await {
         Ok(true) => return Ok(true),
         Ok(false) => "Telegram's permissions for your account in this chat do not allow polls.",

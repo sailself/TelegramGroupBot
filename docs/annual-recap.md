@@ -1,5 +1,7 @@
 # The Year We Lived · 群聊年鉴
 
+> **Phase 2 status note (December 26, 2026).** This document captures the original design and pilot rationale. For current implementation behavior, see the [implementation review](annual-recap-implementation.md) and [builder guide](../scripts/recap_2026/README.md). Key Phase 2 changes: `/my2026` in a group now replies directly in-group with collapsed sections and compact plain-text fallback (requiring explicit `"group_public": true`), DM-to-group share cards and `/vid` invocation were dropped, and Style Switcher, Group OST, `/guess2026`, and the hybrid encrypted DM-only Time Capsule (`runtime.sqlite` v4) were added.
+
 For the current code, live-test boundaries and review questions, start with the [implementation review](annual-recap-implementation.md).
 
 **Revision 3.3 · December 25, 2026 · Awards and rankings**

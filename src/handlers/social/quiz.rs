@@ -383,7 +383,13 @@ async fn send_questions(
         };
         if let Some(id) = board {
             if let Some(poll) = message.poll().filter(|poll| !poll.is_anonymous) {
-                super::scores::register(target.chat, id, poll.id.clone(), question.correct_index);
+                super::scores::register(
+                    target.chat,
+                    id,
+                    poll.id.clone(),
+                    question.correct_index,
+                    "quiz",
+                );
             }
         }
     }

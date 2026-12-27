@@ -13,7 +13,17 @@ from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
 from archive import quarter, require
-from recap import digest, encode, plain, read, reviewed, scope, validate, write
+from recap import (
+    digest,
+    encode,
+    plain,
+    read,
+    reviewed,
+    scope,
+    validate,
+    validate_quiz_questions,
+    write,
+)
 
 VERSION = "editor-v1"
 VOICES = {
@@ -37,9 +47,11 @@ WRITER = (
     "without identifying details. Link each motif to one observed detail. "
     'Return {"content":{"title":"...","intro":"...","sections":'
     '[{"title":"...","body":"...","open":false}],"closing":"...",'
-    '"image_prompt":"...","motifs":[{"object":"...","meaning":"..."}]},'
+    '"image_prompt":"...","scene_core":"...","motifs":[{"object":"...","meaning":"..."}]},'
     '"citations":{"title":["m1"],"intro":["m1"],"closing":["m1"],'
-    '"image_prompt":["m1"],"sections.0":["m1"],"motifs.0":["m1"]}}. '
+    '"image_prompt":["m1"],"scene_core":["m1"],"sections.0":["m1"],"motifs.0":["m1"]}}. '
+    "Existing scene_core, song_prompt (group only), quiz_questions, and group_public "
+    "are preserved automatically if omitted (never emit group_public, cutoff, or art_sha256). "
     "Cite every field and indexed item separately using 1–4 message IDs. "
     "Use only IDs in the memories. Label imagined scenery as such."
 )
@@ -247,10 +259,17 @@ def collect(call, batches):
     return quarters
 
 
-def check_story(result, cutoff, allowed):
+def check_story(result, cutoff, allowed, scope_kind):
     require(set(result) == {"content", "citations"}, "invalid writer response")
     content = result["content"]
-    require("cutoff" not in content and "art_sha256" not in content, "protected fields")
+    require(
+        "cutoff" not in content
+        and "art_sha256" not in content
+        and "group_public" not in content,
+        "protected fields",
+    )
+    if scope_kind != "group":
+        require("song_prompt" not in content, "song_prompt is group-only")
     validate({**content, "cutoff": cutoff, "art_sha256": None})
     plain(content["image_prompt"], 8192)
     plain(content["closing"], 4096)
@@ -258,8 +277,17 @@ def check_story(result, cutoff, allowed):
     fields = {"title", "intro", "closing", "image_prompt"}
     for key in ("sections", "motifs"):
         fields.update(f"{key}.{i}" for i in range(len(content[key])))
+    optional = set()
+    for key in ("scene_core", "song_prompt"):
+        if key in content:
+            plain(content[key], 4096)
+            optional.add(key)
     citations = result["citations"]
-    require(set(citations) == fields, "missing or extra citations")
+    citation_keys = set(citations)
+    require(
+        fields <= citation_keys <= fields | optional,
+        "missing or extra citations",
+    )
     for ids in citations.values():
         refs(ids, allowed)
 
@@ -311,7 +339,7 @@ def edit(args):
         "writer",
         WRITER,
         {"voice": VOICES[key[0]], "baseline": baseline, "quarters": notes},
-        lambda r: check_story(r, cutoff, allowed),
+        lambda r: check_story(r, cutoff, allowed, key[0]),
     )
     citations = result["citations"]
     cited = {ref for ids in citations.values() for ref in ids}
@@ -328,8 +356,18 @@ def edit(args):
             "critic rejected draft",
         ),
     )
+    merged_content = {**result["content"], "cutoff": cutoff, "art_sha256": None}
+    if "scene_core" not in merged_content:
+        merged_content["scene_core"] = baseline.get(
+            "scene_core", result["content"]["image_prompt"]
+        )
+    if key[0] == "group" and "song_prompt" not in merged_content and "song_prompt" in baseline:
+        merged_content["song_prompt"] = baseline["song_prompt"]
+    if key[0] == "user_group" and "group_public" in baseline:
+        merged_content["group_public"] = baseline["group_public"]
+    validate(merged_content)
     candidate = {
-        "content": {**result["content"], "cutoff": cutoff, "art_sha256": None},
+        "content": merged_content,
         "art": None,
         "quotes": [],
         "evidence": original["evidence"]
@@ -339,6 +377,10 @@ def edit(args):
         ],
         "reviewer_notes": "Agent draft. Verify every cited claim, audience and motif before approval.",
     }
+    if key[0] == "group" and "quiz_questions" in original:
+        candidate["quiz_questions"] = validate_quiz_questions(
+            original["quiz_questions"]
+        )
     require(
         read(folder / "index.json")[int(name) - 1] == metadata
         and reviewed(folder, name, metadata)[3] == signature,

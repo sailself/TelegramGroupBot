@@ -55,10 +55,12 @@ mod command {
         Start(String),
         #[command(description = "选择本次聊天的年度回顾")]
         Recap,
-        #[command(description = "私下领取你在本次聊天中的 2026 年画像")]
+        #[command(description = "领取你在本次聊天中的 2026 年画像")]
         My2026(String),
         #[command(description = "打开本群的 2026 年画卷")]
         Group2026,
+        #[command(description = "开启本群 2026 年度趣味竞猜（支持 /guess2026 [1-5] [--ranked]）")]
+        Guess2026(String),
         #[command(rename = "recap_reload", description = "重新加载年鉴（所有者私聊）")]
         RecapReload(String),
         #[command(description = "查看帮助与指令说明")]
@@ -272,7 +274,12 @@ async fn main() -> HandlerResult {
     if CONFIG.telegram.publish_bot_commands {
         let mut commands = published_bot_commands(CONFIG.gemini_api_available());
         if !has_recaps {
-            commands.retain(|c| !matches!(c.command.as_str(), "recap" | "my2026" | "group2026"));
+            commands.retain(|c| {
+                !matches!(
+                    c.command.as_str(),
+                    "recap" | "my2026" | "group2026" | "guess2026"
+                )
+            });
         }
         info!(
             "Publishing {} bot commands to Telegram because PUBLISH_BOT_COMMANDS=true; \
@@ -296,6 +303,12 @@ async fn main() -> HandlerResult {
         .endpoint(handle_command);
 
     let message_handler = Update::filter_message()
+        .branch(
+            dptree::filter(|state: AppState, msg: Message| {
+                handlers::recap::capsule::has_active_session(&state, &msg)
+            })
+            .endpoint(handle_capsule_dm_input),
+        )
         .branch(command_handler)
         .branch(
             dptree::filter(|msg: Message| msg.media_group_id().is_some())
@@ -357,10 +370,10 @@ async fn handle_command(
     // Light commands answer inline; everything else runs on its own task so
     // the dispatcher keeps draining updates while the LLM works.
     match command {
-        Command::Start(payload) if payload.trim().starts_with("recap_") => {
+        Command::Start(payload) if payload.trim() == "capsule_2026" => {
             spawn_logged(
-                "recap handoff",
-                handlers::recap::redeem(bot, state, message, payload),
+                "recap capsule",
+                handlers::recap::capsule::start_entry(bot, state, message),
             );
         }
         Command::Start(_) => handlers::help::start_handler(bot, message).await?,
@@ -368,6 +381,12 @@ async fn handle_command(
             spawn_logged(
                 "recap",
                 handlers::recap::command(bot, state, message, command),
+            );
+        }
+        Command::Guess2026(arg) => {
+            spawn_logged(
+                "guess2026",
+                handlers::recap::guess::command(bot, state, message, arg),
             );
         }
         Command::Help => handlers::help::help_handler(bot, message).await?,
@@ -651,6 +670,14 @@ fn dispatch_selection(bot: Bot, state: AppState, query: CallbackQuery) {
     }
 }
 
+async fn handle_capsule_dm_input(bot: Bot, state: AppState, message: Message) -> HandlerResult {
+    spawn_logged(
+        "recap capsule input",
+        handlers::recap::capsule::handle_dm_input(bot, state, message),
+    );
+    Ok(())
+}
+
 async fn handle_media_group(state: AppState, message: Message) -> HandlerResult {
     media::handle_media_group(&state, &message);
     handlers::responses::log_message(&state, &message).await;
@@ -721,9 +748,12 @@ mod tests {
     fn yearbook_commands_preserve_start_and_keep_reload_private() {
         let parse = |s| <Command as BotCommands>::parse(s, "test_bot").unwrap();
         assert!(matches!(parse("/start"), Command::Start(s) if s.is_empty()));
-        assert!(matches!(parse("/start recap_abc"), Command::Start(s) if s == "recap_abc"));
+        assert!(matches!(parse("/start capsule_2026"), Command::Start(s) if s == "capsule_2026"));
         assert!(matches!(parse("/my2026@test_bot"), Command::My2026(s) if s.is_empty()));
         assert!(matches!(parse("/group2026"), Command::Group2026));
+        assert!(
+            matches!(parse("/guess2026 --ranked 3"), Command::Guess2026(s) if s == "--ranked 3")
+        );
         assert!(matches!(parse("/recap"), Command::Recap));
         assert!(matches!(parse("/recap_reload"), Command::RecapReload(_)));
         assert!(!published_bot_commands(true)

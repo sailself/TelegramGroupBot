@@ -28,7 +28,7 @@ const VISION_SYSTEM_PROMPT: &str = concat!(
 // Only generation consumes the budget. Cache hits and reviewed images are free.
 static ATTEMPTS: Mutex<VecDeque<(Instant, i64)>> = Mutex::new(VecDeque::new());
 
-pub(super) fn reserve(user_id: i64) -> bool {
+pub(in crate::handlers::recap) fn reserve(user_id: i64) -> bool {
     let mut attempts = ATTEMPTS.lock().unwrap_or_else(|err| err.into_inner());
     admit(&mut attempts, user_id, Instant::now())
 }
@@ -80,11 +80,20 @@ pub(super) fn reviewed(bytes: Vec<u8>, content: &Content) -> Option<Cover> {
 }
 
 pub(super) async fn generate(content: &Content) -> Option<Cover> {
-    let request =
-        generate_image_with_configured_default(&content.image_prompt, &[], None, None, false, None);
+    generate_with_prompt(&content.image_prompt, &content.motifs).await
+}
+
+pub(in crate::handlers::recap) async fn generate_with_prompt(
+    prompt: &str,
+    motifs: &[Motif],
+) -> Option<Cover> {
+    if prompt.trim().is_empty() {
+        return None;
+    }
+    let request = generate_image_with_configured_default(prompt, &[], None, None, false, None);
     let (_, result) = tokio::time::timeout(RENDER_TIMEOUT, request).await.ok()?;
     let image = photo(result.ok()?.into_iter().next()?)?;
-    let legend = tokio::time::timeout(VISION_TIMEOUT, verify(&image, &content.motifs))
+    let legend = tokio::time::timeout(VISION_TIMEOUT, verify(&image, motifs))
         .await
         .ok()
         .flatten()

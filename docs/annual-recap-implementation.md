@@ -1,10 +1,10 @@
 # Annual recap implementation review
 
-**December 25, 2026 · Local pilot · Base commit `cbf99f4`**
+**December 26, 2026 · Phase 1 + Phase 2 (local verification complete)**
 
-The Python builder prepares a yearbook from a read-only snapshot. A reviewer selects what to publish. The Rust bot serves the selected edition without reading a year of chat history on each command. Group artwork is prepared offline. A personal portrait can generate art on its first open.
+The Python builder prepares a yearbook, group-personal portraits, opted-in DM portraits, style/OST prompts, and starter quiz questions from a read-only snapshot. A reviewer selects what to publish and explicitly approves which group-personal portraits may appear publicly in groups. The Rust bot serves the active edition without reading a year of chat history on each command. Group artwork is prepared offline; personal art and alternate styles can generate on demand with per-style caching.
 
-**Review the working tree, including untracked files.** Most new code lives under [scripts/recap_2026](../scripts/recap_2026/), [src/recaps](../src/recaps/) and [src/handlers/recap](../src/handlers/recap/). A plain `git diff` misses those files and their parent modules. The [design](annual-recap.md) also describes future ideas. This document describes the code available for review.
+The implementation lives under [scripts/recap_2026](../scripts/recap_2026/), [src/recaps](../src/recaps/), and [src/handlers/recap](../src/handlers/recap/). The original [design doc](annual-recap.md) keeps the historical rationale; where Phase 2 changed direction (direct in-group `/my2026` gated by `group_public`, dropped DM-to-group shares and `/vid`, added Style Switcher, Group OST, `/guess2026`, and hybrid encrypted DM Time Capsule), this document reflects the current code.
 
 ## What the owner saw
 
@@ -24,55 +24,51 @@ Group B's private preview, **《十一点，茶还热着》**, leads with activi
 1. **Choose the source and cutoff.** [archive.py](../scripts/recap_2026/archive.py) normalizes timestamps and selects records between local midnight on January 1 and midnight after the configured last day. The operator chooses the last complete day. A uses New York time, B uses `Asia/Shanghai` displayed as 北京时间（东八区）, and C uses Los Angeles time. Calendar boundaries follow local daylight saving rules.
 2. **Separate authors and audiences.** Group metrics exclude empty text, commands, AI requests, synthetic records and configured bot or relay accounts. The snapshot lacks reliable bot flags, so the exclusion list matters. Reply edges require eligible endpoints within one chat. A group portrait's evidence contains the subject's own text. An opted-in DM prefers original audited input matched by chat, message and author, then falls back per message to recognized question wrappers. Ambiguous or enriched passages can be skipped. Audit coverage starts March 31.
 3. **Write a draft.** [stories.py](../scripts/recap_2026/stories.py) and [rankings.py](../scripts/recap_2026/rankings.py) generate Chinese copy, a scene brief and motifs. Groups with at least five contributors outside the co-op theme get leaderboards. Mutual pairs need replies in both directions. Token totals use recorded provider usage. Signature phrases come from configured literal terms. Aliases default to numbered seats.
-4. **Optionally run an editor.** [editor.py](../scripts/recap_2026/editor.py) validates one draft by default. An explicit run extracts observations, reduces them by quarter, writes a candidate and checks its citations with a critic. It saves checkpoints and a separate candidate. The [adapter guide](../scripts/recap_2026/EDITOR.md) describes local commands and opt-in Gemini processing. Local commands are trusted processes with no network sandbox. Replacing author IDs does not anonymize message text.
-5. **Review and publish.** [recap.py](../scripts/recap_2026/recap.py) keeps scoped evidence chunks and an index beside editable drafts. The reviewer checks claims, aliases, quotes, audience and artwork. Approval checks evidence hashes, selected metrics, quote attribution and PNG structure. It binds a digest to each selected draft, evidence record and cover. Publishing repeats validation, writes the edition and atomically replaces the pointer. Approval hashes detect changes. They cannot determine consent or prove that a joke is appropriate.
+4. **Optionally run an editor.** [editor.py](../scripts/recap_2026/editor.py) validates one draft by default. An explicit run extracts observations, reduces them by quarter, writes a candidate and checks its citations with a critic. It saves checkpoints and a separate candidate, protects `cutoff`, `art_sha256`, and `group_public` from writer mutation, rejects `song_prompt` outside `group`, and preserves `scene_core`, `song_prompt`, `group_public`, and `quiz_questions` even when a Phase-1-only writer omits them. The [adapter guide](../scripts/recap_2026/EDITOR.md) describes local commands and opt-in Gemini processing. Local commands are trusted processes with no network sandbox. Replacing author IDs does not anonymize message text.
+5. **Review and publish.** [recap.py](../scripts/recap_2026/recap.py) keeps scoped evidence chunks and an index beside editable drafts. The reviewer checks claims, aliases, quotes, audience, `group_public` consent, `song_prompt`, `quiz_questions`, and artwork. Approval checks evidence hashes, selected metrics, quote attribution and PNG structure. It binds a digest to each selected draft, evidence record and cover. Publishing repeats validation, writes the edition (including optional `quiz_questions`) and atomically replaces the pointer. Approval hashes detect changes; they cannot determine consent or prove that a joke is appropriate.
 
 Keep transcripts, approval files, private mappings and credentials out of Git and deployment packages. The [operator guide](../scripts/recap_2026/README.md) includes commands for synthetic fixtures, profiling, approval, publication and rollback.
 
 ## What the normal bot does
 
-[main.rs](../src/main.rs) dispatches commands and callbacks. [recap.rs](../src/handlers/recap.rs) resolves the caller and source, applies access checks and handles the private handoff. The edition fixes the year at 2026. The lookup key is `(scope_kind, chat_id, user_id)`.
+[main.rs](../src/main.rs) dispatches commands, callbacks, and active DM capsule sessions. [recap.rs](../src/handlers/recap.rs) resolves the caller and source, applies access checks, and routes into [delivery.rs](../src/handlers/recap/delivery.rs), [style.rs](../src/handlers/recap/style.rs), [ost.rs](../src/handlers/recap/ost.rs), [guess.rs](../src/handlers/recap/guess.rs), and [capsule.rs](../src/handlers/recap/capsule.rs). The edition fixes the year at 2026. The report lookup key is `(scope_kind, chat_id, user_id)`.
 
-| Command | Source key | Destination |
+| Entry point | Source key / gate | Destination & behavior |
 | --- | --- | --- |
-| `/group2026` in a group | `group`, current group, zero | Same group, preserving the forum thread when present |
-| `/my2026` in a group | `user_group`, current group, caller | Caller’s protected DM |
-| `/my2026` in a DM | `user_private`, caller, caller | Caller’s protected DM |
-| `/recap` | Requester-bound, single-use picker in the current chat | Same routes as the shortcuts. Availability is checked on selection |
-| `/recap_reload` | Owner DM only | Load a validated edition, keeping the current one if reload fails |
+| `/group2026` in a group | `group`, current group, zero | Same group (preserving forum thread); collapsed clues; optional Style Switcher & Group OST buttons |
+| `/my2026` in a group | `user_group`, current group, caller, `group_public == true` | Replies directly in the same group with all sections collapsed and compact plain-text fallback (omits folded bodies); legacy portraits without `group_public: true` fail closed |
+| `/my2026` in a DM | `user_private`, caller, caller (`group_public` forbidden) | Caller’s DM with `protect_content(true)` |
+| `/guess2026 [1-5] [--ranked]` | Group `quiz_questions`, `recap` + `guess2026` access, poll permissions | Native Telegram quiz polls with CSPRNG anti-repeat cycle and optional 30-minute ranked scoreboard (`"guess2026"`) |
+| `/recap` | Requester-bound picker in the current chat | In groups: yearbook, in-group portrait, quiz launcher, and deep-link to DM Time Capsule. In DM: private portrait and Time Capsule menu |
+| `🎨 换一种画风` (`recap:sp:*` / `recap:st:*`) | Report owner + `group_public` check on `user_group`, single-use picker claim | 4 curated style cards (`watercolor`, `ukiyoe`, `ghibli`, `pixel`) rendered from `scene_core` (fallback `image_prompt`) and cached per style |
+| `🎵 生成/播放本群 2026 片尾曲` (`recap:ost`) | Group report, Gemini API, non-empty `GEMINI_MUSIC_MODEL`, `song_prompt` | Coalesced Lyria generation (180s timeout), replay/generation cooldowns, collapsed Telegram-only lyrics card, `cached_ost` reuse |
+| `💌 2026 时光胶囊` / `/start capsule_2026` | DM only, `recap` access | Hybrid encrypted capsule (`RECAP_CAPSULE_KEY` standard mode + Argon2id passphrase mode) with honest in-memory disclosure, persistent lockout, and revision-bound create/replace/delete |
+| `/recap_reload` | Owner DM only | Reload validated edition, `withdraw <negative-chat-id>`, or `resume <negative-chat-id> <new-edition-id>` |
 
-The group portrait requires a positive membership lookup. When a DM cannot start, the bot sends a neutral placeholder and checks Telegram's ephemeral response before adding a private link. The link expires after five minutes and is bound to the caller, group, edition and report. Redemption checks the private sender, access, current membership and withdrawal status before consuming the token. A restart clears pending links. Bare `/start` retains its existing behavior.
+DM-to-group share cards, the old group-to-DM private handoff (`getChatMember`), and `/vid` invocation were dropped. Bare `/start` retains its existing behavior.
 
-### Storage and delivery
+### Storage, security, and delivery
 
-- [RecapStore](../src/recaps.rs) loads `RECAP_DIR/2026/current.json`, defaulting to `data/recaps` as the root. [Edition validation](../src/recaps/edition.rs) checks the database digest, integrity, manifest, keys, content and referenced PNGs. The bot retains validated reports in memory. Normal startup tolerates a missing or invalid edition. The live message schema stays unchanged.
-- [runtime.sqlite](../src/recaps/runtime.rs) records immutable edition ID bindings, withdrawals and Telegram file references with their legends. A per-report lock serializes concurrent opens. Cache keys include the bot, edition, chat and subject. A new edition starts cold. Reusing an ID with a different database digest fails. Rollback restores an older pointer while preserving runtime state.
-- [Personal art](../src/handlers/recap/delivery/art.rs) uses the configured image helper with the approved brief. The process admits ten generation attempts per hour with a 60-second per-user cooldown. A 120-second image timeout and 15-second vision timeout exclude queue and delivery time. Verification receives the image and object labels with tools disabled. Only confirmed motifs appear as visible clues. Others become inspiration. Provider retries and quota fallback may still occur inside the helpers.
-- [Delivery](../src/handlers/recap/delivery.rs) checks the destination and rechecks access to the report. [Rendering](../src/handlers/recap/delivery/render.rs) builds native Telegram blocks. Recognized rich-format rejection allows a photo and split plain text, retaining table rows. Uncertain sends stop to avoid duplicates. Recaps never use Telegraph.
-- `/my2026 withdraw confirm` blocks that personal report across editions. The owner can suspend an entire source group with `/recap_reload withdraw <group-id>`. A personal withdrawal does not rewrite a group report or erase delivered messages. Shared content requires editorial removal and a rebuild. There is currently no in-chat undo.
+- [RecapStore](../src/recaps.rs) loads `RECAP_DIR/2026/current.json`, defaulting to `data/recaps` as the root. [Edition validation](../src/recaps/edition.rs) checks the database digest, integrity, manifest, keys, `group_public` invariant, content, optional `quiz_questions`, and referenced PNGs. Normal startup tolerates a missing or invalid edition. The live message schema stays unchanged.
+- [runtime.sqlite](../src/recaps/runtime.rs) uses `PRAGMA user_version = 4` (`PRAGMA secure_delete = ON`) and upgrades v1/v2/v3 databases transactionally, preserving editions, withdrawals, `suspended_editions`, `cached_media` (backfilling `style = 'default'`), `cached_ost`, and `capsules`. Time capsules work even before any edition is loaded and survive edition upgrades and rollbacks. Older binaries must not open a migrated v4 database; keep a consistent pre-upgrade backup before reverting binaries.
+- **Time capsule hardening** ([capsule_crypto.rs](../src/recaps/capsule_crypto.rs), [capsule.rs](../src/handlers/recap/capsule.rs)):
+  - Standard server-key mode uses a per-user SHA-256 subkey derived from `RECAP_CAPSULE_KEY` (32-byte hex or base64, redacted in logs) + ChaCha20-Poly1305. Passphrase mode (`口令加密模式（不保存口令）`) uses Argon2id (`m=19456,t=2,p=1` in `spawn_blocking`) + ChaCha20-Poly1305; passphrases are processed transiently in memory only and never persisted or logged (not advertised as zero-knowledge).
+  - Active DM capsule sessions are intercepted in `dptree` **before** command dispatch. Claiming an entry calls `PendingEntryGuard::replace_without_timeout`, detaching the original 5-minute deadline so `Processing` cannot expire mid-operation and leak follow-up input to `bot.db` or auto-`/q`.
+  - Prompts must be confirmed delivered before arming or advancing an input session; failed prompt sends leave no active session.
+  - Creation (`ExpectedCapsule::Absent`), replacement (single-use revision-bound token + `UPDATE ... WHERE sealed_at = ? AND nonce = ?`), deletion (single-use revision-bound token + `DELETE ... WHERE sealed_at = ? AND nonce = ?`), and unlock-failure updates are all revision-bound.
+  - Consecutive wrong passphrases persist in SQLite (`failed_unlocks`, `locked_until`: 15 min at 3, 60 min at 6+) with a 2s in-memory throttle and best-effort message deletion (including on too-fast and slash rejections).
+- **Art & retry safety**: [Personal art](../src/handlers/recap/delivery/art.rs) and [style cards](../src/handlers/recap/style.rs) share the 10/hour, 60s-per-user budget and bounded vision check. [Delivery](../src/handlers/recap/delivery.rs), [style.rs](../src/handlers/recap/style.rs), [ost.rs](../src/handlers/recap/ost.rs), and [guess.rs](../src/handlers/recap/guess.rs) recheck withdrawal/edition currency before every send and again after every internal retry delay (`safe_retry_delay` or `RetryAfter`). Recognized rich-format rejection falls back to Telegram photo/split plain text (compact for in-group `/my2026`); recaps, style cards, and OST lyrics never use Telegraph.
+- **Withdrawals & recovery**: `/my2026 withdraw confirm` blocks that portrait (and its quiz questions) across editions. `/recap_reload withdraw <group-id>` suspends the group, its portraits, OST, and quizzes; `/recap_reload resume <group-id> <new-edition-id>` lifts suspension only on a newly loaded reviewed edition while preserving individual withdrawals. Back up `runtime.sqlite` and `RECAP_CAPSULE_KEY` separately; losing or rotating the key makes existing standard-mode capsules undecryptable.
 
-## What was actually tested
-
-**Owner-only preview.** The test bot could not access Group B. [preview.rs](../src/handlers/recap/preview.rs) uses a separate directory, bot binding and whitelisted owner DM. It accepts one reviewed group report. It never starts the normal dispatcher or opens the chat database. Only one polling process should use the test token.
-
-Earlier previews reached Telegram. Two subsequent requests reached the listener but failed with a generic error. A direct private resend confirmed all ten tables and the revised clock label. The updated listener caches the photo, retries failed connection establishment and short explicit flood waits, and records sanitized failure categories. The original cause remains unknown. The direct resend and mocked retry test do not establish that a live cached resend has succeeded through the updated listener.
-
-**Local checks.** The last Rust run passed 1,036 tests with three existing ignored tests. Build, formatting and strict all-target Clippy passed. All 18 Python tests passed. The local preview passed offline validation. No production rollout occurred.
+## Verification
 
 ```powershell
-git status --short --untracked-files=all
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo build --locked
 cargo test --locked
 python -B -m unittest discover -s scripts/recap_2026
-# Requires the ignored local fixture and test bot configuration
+# Optional owner-only offline preview fixture check
 cargo run -- --check-recap-preview
 ```
 
-## Questions for a quick review
-
-1. **Isolation.** Can a stale callback, replayed link, membership change or withdrawal during generation expose a report to another reader? Check the final send and every fallback.
-2. **Evidence.** Can pasted text survive DM cleanup? Can edited rankings, credit lines or prose disagree with the underlying evidence despite passing approval? Inspect ties and truncated rankings.
-3. **Operations.** How should a rebuilt group resume after a persistent suspension? What happens if a reload races with a cache write or a rollback? Check the differing retry behavior of the preview and normal delivery paths.
-4. **Launch gaps.** Verify actual group permissions, a first-time Telegram DM handoff, live personal art and vision latency, and cached delivery. Other group covers, sharing, capsules, style switching and multimedia remain outside this pilot.
+All four suites (Rust formatting, strict all-target Clippy, Rust unit tests including capsule deadline/revision/prompt-failure and retry-delay withdrawal tests, and Python offline/editor regression tests) cover the Phase 1 and Phase 2 flows. Before production rollout: pull the final post-Dec-31 snapshot, confirm exclusions and display aliases, set `"group_public": true` only on reviewed group-personal portraits intended for in-group display, verify `lyria-4` Chinese lyrics in live testing, and configure/back up a dedicated production `RECAP_CAPSULE_KEY`.

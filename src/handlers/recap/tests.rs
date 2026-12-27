@@ -1,5 +1,5 @@
 use super::*;
-use crate::recaps::{Content, RecapStore};
+use crate::recaps::RecapStore;
 use crate::test_support::{response_with_status, ExpectedRequest, TestServer};
 use serde_json::json;
 
@@ -23,14 +23,6 @@ fn api(method: &str, result: serde_json::Value) -> ExpectedRequest {
     )
 }
 
-fn membership(user: i64, status: &str) -> ExpectedRequest {
-    api(
-        "GetChatMember",
-        json!({"user":{"id":user,"is_bot":false,"first_name":"Test"},"status":status}),
-    )
-    .with_body_fragment(br#""chat_id":-23"#)
-}
-
 #[test]
 fn menu_is_bound_to_sender_chat_message_and_deadline() {
     let req = PendingRequests::new();
@@ -48,9 +40,21 @@ fn menu_is_bound_to_sender_chat_message_and_deadline() {
     assert!(take_menu(&req, &msg, 10, "recap:reveal").is_none());
     assert_eq!(
         take_menu(&req, &msg, 10, "recap:me"),
-        Some(personal(-23, 10))
+        Some(MenuAction::Open(personal(-23, 10)))
     );
     assert!(take_menu(&req, &msg, 10, "recap:me").is_none());
+    req.insert(
+        id.clone(),
+        Pending::Menu {
+            user: 10,
+            expires: Instant::now() + TTL,
+        },
+    );
+    assert_eq!(
+        take_menu(&req, &msg, 10, "recap:guess"),
+        Some(MenuAction::Guess)
+    );
+    assert!(take_menu(&req, &message(10, 10), 10, "recap:guess").is_none());
     req.insert(
         id,
         Pending::Menu {
@@ -66,170 +70,124 @@ fn menu_is_bound_to_sender_chat_message_and_deadline() {
     assert!(caller(&bot).is_none());
 }
 
-#[test]
-fn redemption_is_one_time_and_wrong_viewer_cannot_burn_it() {
-    let req = PendingRequests::new();
-    let token = link_token().unwrap();
-    assert!(
-        token.len() <= 64
-            && token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    );
-    assert_ne!(token, link_token().unwrap());
-    let key = personal(-23, 10);
-    let insert = |expires| {
-        req.insert(
-            token.clone(),
-            Pending::Handoff {
-                key,
-                edition: "pilot".into(),
-                expires,
-            },
-        )
-    };
-    insert(Instant::now());
-    assert!(matching_link(&req, &token, 10, true).is_none());
-    insert(Instant::now() + TTL);
-    assert!(matching_link(&req, &token, 11, true).is_none());
-    assert_eq!(
-        matching_link(&req, &token, 10, false),
-        Some((key, "pilot".into()))
-    );
-    let winners = std::thread::scope(|s| {
-        let jobs: Vec<_> = (0..8)
-            .map(|_| s.spawn(|| matching_link(&req, &token, 10, true)))
-            .collect();
-        jobs.into_iter().filter_map(|j| j.join().unwrap()).count()
-    });
-    assert_eq!(winners, 1);
-    assert!(matching_link(&req, &token, 10, false).is_none());
-}
-
 #[tokio::test]
-async fn membership_requires_current_matching_account() {
-    let server=TestServer::new(vec![membership(10,"member"),membership(11,"member"),membership(10,"left"),
-        ExpectedRequest::new("POST","/bot123:test/GetChatMember",response_with_status(403,
-            br#"{"ok":false,"error_code":403,"description":"Forbidden: insufficient permissions"}"#.to_vec()))]);
-    let bot = Bot::new("123:test").set_api_url(server.base_url());
-    let key = personal(-23, 10);
-    assert!(member(&bot, key).await);
-    for _ in 0..3 {
-        assert!(!member(&bot, key).await);
-    }
-    server.join().unwrap();
-}
-
-#[tokio::test]
-async fn ordinary_placeholder_never_receives_handoff_button() {
-    let server=TestServer::new(vec![api("SendMessage",json!({"message_id":70,"chat":{"id":-23,"type":"group","title":"Fixture"},"date":110,"text":"neutral"}))
-        .with_body_fragment(START_FIRST.as_bytes())
-        .with_body_fragment(br#""receiver_user_id":10"#)]);
-    let bot = Bot::new("123:test").set_api_url(server.base_url());
-    let state = AppState::new(
-        crate::db::test_support::init_test_db("recap-neutral").await,
-        42,
-        "fixture_bot".into(),
-    );
-    let report = Report {
-        key: personal(-23, 10),
-        edition_id: "test".into(),
-        content: Content::default(),
-    };
-    offer_link(&bot, &state, &report).await.unwrap();
-    assert_eq!(state.recap_requests.count(), 0);
-    server.join().unwrap();
-    state.db.shutdown().await;
-}
-
-#[tokio::test]
-async fn rejected_ephemeral_prompt_falls_back_to_neutral_notice_without_token() {
-    let server = TestServer::new(vec![
-        ExpectedRequest::new(
-            "POST",
-            "/bot123:test/SendMessage",
-            response_with_status(
-                400,
-                br#"{"ok":false,"error_code":400,"description":"Bad Request: ephemeral messages are not supported"}"#.to_vec(),
-            ),
-        )
-        .with_body_fragment(START_FIRST.as_bytes())
-        .with_body_fragment(br#""receiver_user_id":10"#),
-        api(
-            "SendMessage",
-            json!({"message_id":71,"chat":{"id":-23,"type":"group","title":"Fixture"},"date":111,"text":"neutral"}),
-        )
-        .with_body_fragment(START_FIRST.as_bytes()),
-    ]);
-    let bot = Bot::new("123:test").set_api_url(server.base_url());
-    let state = AppState::new(
-        crate::db::test_support::init_test_db("recap-ephemeral-fallback").await,
-        42,
-        "fixture_bot".into(),
-    );
-    let report = Report {
-        key: personal(-23, 10),
-        edition_id: "test".into(),
-        content: Content::default(),
-    };
-    offer_link(&bot, &state, &report).await.unwrap();
-    assert_eq!(state.recap_requests.count(), 0);
-    server.join().unwrap();
-    state.db.shutdown().await;
-}
-
-#[tokio::test]
-async fn private_group_handoff_survives_wrong_caller_and_delivers_only_in_dm() {
+async fn user_group_my2026_replies_directly_in_group_without_protect_content() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = AppState::new(
-        crate::db::test_support::init_test_db("recap-handoff").await,
+        crate::db::test_support::init_test_db("recap-ingroup").await,
         42,
         "fixture_bot".into(),
     );
     state.recaps = std::sync::Arc::new(RecapStore::new(dir.path().to_owned()));
-    crate::recaps::tests::publish(dir.path(), "pilot", "Local test", None).await;
+    crate::recaps::tests::publish(dir.path(), "pilot", "Group Portrait", None).await;
     state.recaps.reload().await.unwrap();
-    let key = personal(-1, 1);
-    let token = link_token().unwrap();
-    state.recap_requests.insert(
-        token.clone(),
-        Pending::Handoff {
-            key,
-            edition: "pilot".into(),
-            expires: Instant::now() + TTL,
-        },
-    );
-    let member = || {
-        api(
-            "GetChatMember",
-            json!({"user":{"id":1,"is_bot":false,"first_name":"Test"},"status":"member"}),
-        )
-        .with_body_fragment(br#""chat_id":-1"#)
-    };
-    let dm = |who| json!({"message_id":70,"chat":{"id":who,"type":"private","first_name":"Fixture"},"date":110,"text":"OK"});
-    let expired = |who| api("SendMessage", dm(who)).with_body_fragment(EXPIRED.as_bytes());
+
+    let group_status = json!({"message_id":70,"chat":{"id":-1,"type":"group","title":"Fixture"},"date":110,"text":"OK"});
     let server = TestServer::new(vec![
-        expired(2),
-        member(),
-        api("SendMessage", dm(1)).with_body_fragment(br#""chat_id":1"#),
-        member(),
-        api("SendRichMessage", dm(1))
-            .with_body_fragment(b"Local test")
-            .with_body_fragment(b"name=\"chat_id\"\r\n\r\n1\r\n"),
+        api("SendMessage", group_status.clone())
+            .with_body_fragment(br#""chat_id":-1"#)
+            .with_body_fragment(br#""reply_parameters":{"message_id":34"#),
+        api("SendRichMessage", group_status)
+            .with_body_fragment(b"Group Portrait")
+            .with_body_fragment(b"name=\"chat_id\"\r\n\r\n-1\r\n")
+            .with_body_fragment(br#""message_id":34"#)
+            .with_body_fragment(b"capsule_2026"),
         api("DeleteMessage", json!(true)),
-        expired(1),
     ]);
     let bot = Bot::new("123:test").set_api_url(server.base_url());
-    for user in [2, 1, 1] {
-        redeem(
-            bot.clone(),
-            state.clone(),
-            message(user, user),
-            token.clone(),
-        )
+    open(&bot, &state, personal(-1, 1), None, Some(MessageId(34)))
         .await
         .unwrap();
-    }
+    server.join().unwrap();
+    state.db.shutdown().await;
+}
+
+#[tokio::test]
+async fn user_private_my2026_delivers_protected_in_dm_with_capsule_button() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::new(
+        crate::db::test_support::init_test_db("recap-private").await,
+        42,
+        "fixture_bot".into(),
+    );
+    state.recaps = std::sync::Arc::new(RecapStore::new(dir.path().to_owned()));
+    crate::recaps::tests::publish(dir.path(), "pilot", "Private Portrait", None).await;
+    state.recaps.reload().await.unwrap();
+
+    let dm = json!({"message_id":70,"chat":{"id":1,"type":"private","first_name":"Fixture"},"date":110,"text":"OK"});
+    let server = TestServer::new(vec![
+        api("SendMessage", dm.clone())
+            .with_body_fragment(br#""chat_id":1"#)
+            .with_body_fragment(br#""protect_content":true"#),
+        api("SendRichMessage", dm)
+            .with_body_fragment(b"Private Portrait")
+            .with_body_fragment(b"name=\"chat_id\"\r\n\r\n1\r\n")
+            .with_body_fragment(b"name=\"protect_content\"\r\n\r\ntrue\r\n")
+            .with_body_fragment(b"recap:cap:menu"),
+        api("DeleteMessage", json!(true)),
+    ]);
+    let bot = Bot::new("123:test").set_api_url(server.base_url());
+    open(&bot, &state, personal(1, 1), None, Some(MessageId(34)))
+        .await
+        .unwrap();
+    server.join().unwrap();
+    state.db.shutdown().await;
+}
+
+#[tokio::test]
+async fn close_button_only_allows_its_owner() {
+    let state = AppState::new(
+        crate::db::test_support::init_test_db("recap-close").await,
+        42,
+        "fixture_bot".into(),
+    );
+    let server = TestServer::new(vec![
+        api("AnswerCallbackQuery", json!(true)).with_body_fragment(br#""show_alert":true"#),
+        api("AnswerCallbackQuery", json!(true)),
+        api("DeleteMessage", json!(true)),
+    ]);
+    let bot = Bot::new("123:test").set_api_url(server.base_url());
+    let wrong: CallbackQuery = serde_json::from_value(json!({
+        "id": "cb1",
+        "from": {"id": 99, "is_bot": false, "first_name": "Other"},
+        "chat_instance": "ci",
+        "message": {"message_id": 55, "date": 100, "chat": {"id": -1, "type": "group", "title": "G"}, "text": "menu"},
+        "data": "recap:close:10"
+    })).unwrap();
+    let owner: CallbackQuery = serde_json::from_value(json!({
+        "id": "cb2",
+        "from": {"id": 10, "is_bot": false, "first_name": "Owner"},
+        "chat_instance": "ci",
+        "message": {"message_id": 55, "date": 100, "chat": {"id": -1, "type": "group", "title": "G"}, "text": "menu"},
+        "data": "recap:close:10"
+    })).unwrap();
+    callback(bot.clone(), state.clone(), wrong).await.unwrap();
+    callback(bot, state.clone(), owner).await.unwrap();
+    server.join().unwrap();
+    state.db.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_user_group_portrait_without_group_public_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::new(
+        crate::db::test_support::init_test_db("recap-legacy-ug").await,
+        42,
+        "fixture_bot".into(),
+    );
+    state.recaps = std::sync::Arc::new(RecapStore::new(dir.path().to_owned()));
+    crate::recaps::tests::publish_legacy_private_portraits(dir.path(), "legacy", "Legacy").await;
+    state.recaps.reload().await.unwrap();
+
+    let server = TestServer::new(vec![api(
+        "SendMessage",
+        json!({"message_id":71,"chat":{"id":-1,"type":"group","title":"Fixture"},"date":110,"text":"OK"}),
+    )
+    .with_body_fragment("尚未通过群内公开发放审核".as_bytes())]);
+    let bot = Bot::new("123:test").set_api_url(server.base_url());
+    open(&bot, &state, personal(-1, 1), None, Some(MessageId(34)))
+        .await
+        .unwrap();
     server.join().unwrap();
     state.db.shutdown().await;
 }
